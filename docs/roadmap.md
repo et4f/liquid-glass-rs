@@ -110,8 +110,9 @@ Status as of 2026-12-23.
       desktop content; `Adaptive` falls back to on-demand `pacing_idle` (default
       500 ms) after the last move / `keep_paced`. Blur is cached when the
       backdrop is still; `wait_ms` reported separately. Measured on the dev
-      machine (60 Hz-class output, DXGI and WGC) in `performance.md`; high-refresh
-      displays still open.
+      machine (60 Hz and 120 Hz primary outputs, DXGI and WGC) in `performance.md`;
+      composition cadence follows the primary output (100 Hz secondary not
+      independently scanout-verified).
 - [x] In-app control entry point: `GlassControl` (glass over the application's own
       scene texture, premultiplied blend, ROI blur) + `inapp-demo` binary.
 - [x] `GlassControl` batch API: `GlassItem`, `blur_items`, `draw_items`,
@@ -129,7 +130,7 @@ Status as of 2026-12-23.
       reviewed for 0.1.0 (`docs/api-review.md`); several `GlassOverlay` instances
       (one per output) running concurrently was verified on two outputs; a
       host-owned paced present is now available (`Pacing`, `set_paced`,
-      `keep_paced`), verified at 60 Hz-class refresh only.
+      `keep_paced`), verified at 60 Hz and 120 Hz primary refresh.
 - [x] Overlapping overlays on one output: two `GlassOverlay` processes whose
       panels overlap by most of their area; content verification of ordinary
       dirty rects (`set_verify_all_changes`) stops them from waking each other

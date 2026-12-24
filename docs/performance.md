@@ -2,7 +2,8 @@
 
 Measured 2026-12-23 on the development machine:
 
-- Windows, desktop 2560×1600 physical at 200 % scaling (120 Hz output), 16 logical cores.
+- Windows, desktop 2560×1600 physical at 200 % scaling (120 Hz-capable panel, Windows output mode 60 Hz during the
+  baseline below; 120 Hz paced runs are in the pacing section), 16 logical cores.
 - Build profile: `[profile.dev]` with `opt-level = 1` for workspace crates and
   `opt-level = 3` for dependencies (i.e. **not** a release build — numbers are
   indicative, not final).
@@ -292,8 +293,10 @@ percentile.
 ## Refresh-locked pacing (paced present)
 
 One default `GlassOverlay` on output 0 (DXGI, 2560×1600 at 200 %, panel
-1720×960 px in a 1928×1168 window), release build, Intel Arc iGPU, 60 Hz-class
-output. `frame-waitable true` (`Overlay::is_frame_paced()`); stats from
+1720×960 px in a 1928×1168 window), release build, Intel Arc iGPU. The table
+below was measured while Windows had the primary output at 60 Hz (the panel is
+120 Hz-capable); the 120 Hz and 100 Hz secondary runs follow in the next
+subsection. `frame-waitable true` (`Overlay::is_frame_paced()`); stats from
 `--stats` / the test driver (`Step::wait_ms` = time spent waiting for a free
 swap chain frame slot before rendering).
 
@@ -324,18 +327,53 @@ waiting ahead of the GPU commands, not shader time. In paced mode the wait is
 explicit (`wait_ms`) and happens before any GPU work, so the GPU timestamps
 measure the passes: 0.59 ms glass + 1.55 ms blur for the same motion.
 
-Cadence caveat: on this machine `DwmFlush` returns every 10 ms (DWM
-composition clock), and the waitable releases in a 20 / 20 / 10 ms pattern on
-the CPU side (mean 16.6 ms ≈ 60 fps). `present_gaps_ms` measures CPU submit
-ticks, so its p50 is ~20 ms and p95 ~20 ms even though the mean is 16.6 ms and
-frames still map to consecutive display refreshes. High-refresh displays
-(120 Hz+) were not available; pacing is refresh-relative, not a fixed 60 Hz.
+Cadence caveat at 60 Hz: with the primary configured at 60 Hz the waitable
+releases in a 20 / 20 / 10 ms pattern on the CPU side (mean 16.6 ms ≈ 60 fps)
+even though the average present interval is one display refresh; `present_gaps_ms`
+measures CPU submit ticks, so its p50 is ~20 ms and p95 ~20 ms. `DwmFlush` was
+also 10 ms at that time.
+
+### High-refresh and mixed-refresh outputs (measured 2026-12-24)
+
+Setup: primary `\\.\DISPLAY1` 2560×1600 @ 200 % (panel modes include 120 Hz,
+Windows was set to 60 Hz), secondary `\\.\DISPLAY2` 2560×1440 @ 125 % at 100 Hz.
+The primary was temporarily switched to 2560×1600 @ 120 Hz with
+`ChangeDisplaySettingsEx` for these runs and then restored to 60 Hz.
+
+With the primary still at 60 Hz, an overlay on the 100 Hz secondary rendered
+~60 fps with the same 20 / 20 / 10 ms pattern (120 frames in 2.0 s, gaps mean
+16.70 ms, p50 19.98, p95 20.04) — the compositor cadence was limited by the
+60 Hz primary, not by the secondary panel.
+
+Primary at 120 Hz (secondary at 100 Hz):
+
+| Scenario | Rendered | Present gap | Frame-slot wait | CPU draw | Present call | GPU blur | GPU glass |
+|---|---|---|---|---|---|---|---|
+| Output 0 (120 Hz), `RefreshLocked`, static 2.0 s | 240 (120.0 fps) | mean 8.34, p50 8.33, p95 8.42 ms | mean 6.48, p50 6.86, p95 8.09 ms | mean 0.04 ms | mean 0.06 ms | mean 0.11, p50 0.00 ms (cached) | mean 0.72, p50 0.56, p95 2.34 ms |
+| Output 0 (120 Hz), `Adaptive`, moving 1.5 s | 181 (120.7 fps) | mean 8.30, p50 8.33, p95 8.39 ms | mean 4.76, p50 4.67, p95 6.82 ms | mean 0.05 ms | mean 0.06 ms | mean 1.07, p50 0.38, p95 3.39 ms | mean 0.49, p50 0.24, p95 1.89 ms |
+| Output 1 (100 Hz panel), `RefreshLocked`, static 1.5 s | 181 (120.7 fps) | mean 8.30, p50 8.33, p95 8.40 ms | mean 6.36, p50 5.95, p95 8.04 ms | mean 0.05 ms | mean 0.06 ms | mean 0.29, p50 0.10 ms | mean 0.49, p50 0.16 ms |
+| Output 1 (100 Hz panel), `Adaptive`, moving 1.2 s | 145 (120.8 fps) | mean 8.30, p50 8.33, p95 8.39 ms | mean 5.40, p50 5.17, p95 6.91 ms | mean 0.07 ms | mean 0.07 ms | mean 0.19, p50 0.11 ms | mean 0.18, p50 0.09 ms |
+
+- On the 120 Hz output the wait/present cadence is a steady 8.33 ms (120 fps);
+  raw wait alternates ~8.0 / ~4.5 ms as the waitable is re-armed, and GPU cost
+  at 2560×1600 @ 200 % stays around 0.5–1.1 ms mean per frame.
+- `Adaptive` fallback: after stopping the move, paced frames continued for the
+  500 ms idle window (`paced=false` at +612 ms; rendered stopped at 241 after
+  181 move frames ≈ 60 paced frames in the tail) and then went idle (`paced=false`
+  at +815/+1017 ms, only a single stray desktop-change frame).
+- The 100 Hz secondary also receives 8.33 ms ticks from the compositor while the
+  primary is 120 Hz — DWM's composition cadence follows the primary output. What
+  the 100 Hz panel actually scans out (some of the 120 compositor frames per
+  second skipped) was not measured independently; see open items.
+- `DwmFlush` measured ~8.3 ms mean (alternating 7.8 / 8.8 ms) at primary 120 Hz
+  vs a steady ~10 ms at primary 60 Hz.
 
 ## Not yet measured (open items)
 
-- Refresh-locked pacing on a high-refresh (120 Hz+) display, and the display-side
-  frame interval measured independently of CPU submit ticks (e.g. via
-  `IDXGISwapChain::GetFrameStatistics` or a capture card).
+- Display-side frame interval measured independently of CPU submit ticks (e.g.
+  `IDXGISwapChain::GetFrameStatistics` or a capture card), in particular what a
+  100 Hz secondary panel scans out while DWM composes at the 120 Hz primary
+  cadence.
 - Discrete GPU / non-Intel-GPU and real-HDR-display runs of the two-overlay
   scenario (only Intel Arc iGPU with two SDR outputs was measured).
 - GPU timestamp query overhead isolated (one disjoint + three timestamp queries

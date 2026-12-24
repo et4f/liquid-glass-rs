@@ -90,9 +90,12 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   through `--hdr-output force` only. Multi-monitor and mixed-DPI layout were
   verified on a two-output setup (2560×1600 @ 200 % + 2560×1440 @ 125 %).
 - No DWM hook: only public APIs (D3D11, DirectComposition, DXGI, WGC) are used.
-- Refresh-locked pacing was measured on a 60 Hz-class output only; high-refresh
-  (120 Hz+) displays were not available. On the dev machine DWM composes on a
-  10 ms clock, so CPU-side present ticks show a 20/20/10 ms pattern (mean
-  ~16.6 ms) even though frames map to consecutive display refreshes.
+- Refresh-locked pacing measured at 60 Hz and 120 Hz: 180 frames in 3.0 s
+  (~59.8 fps) with the output at 60 Hz and 240 frames in 2.0 s (120 fps,
+  8.33 ms cadence, GPU glass ~0.7–1.1 ms) with the primary switched to its
+  120 Hz mode; adaptive motion 181 frames in 1.5 s at 120 Hz. Composition
+  cadence follows the primary output (a 100 Hz secondary was capped at 60 fps
+  when the primary was 60 Hz and ticked at 8.33 ms when it was 120 Hz). The
+  actual scanout interval on the 100 Hz panel was not measured independently.
 
 [0.1.0]: https://github.com/et4f/liquid-glass-rs/releases/tag/v0.1.0

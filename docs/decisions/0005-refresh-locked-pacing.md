@@ -66,12 +66,17 @@ silently never applied and there was no waitable object to wait on.
   machine that is ~1.1 ms GPU and a thread sleeping ~16 ms on the waitable per
   frame. That is why pacing is opt-in / adaptive and the default remains
   on-demand.
-- Cadence caveat: on the dev machine DWM composes on a 10 ms clock (`DwmFlush`
-  returns every 10 ms), so the waitable releases in a 20 / 20 / 10 ms pattern on
-  the CPU side (mean 16.6 ms ≈ 60 fps) while frames still land on consecutive
-  display refreshes. `present_gaps_ms` reports CPU submit ticks, not the
-  display-side interval. High-refresh displays (120 Hz+) were not available to
-  test; pacing is refresh-relative, not a hard-coded 60 Hz.
+- Cadence: with the dev machine's primary output at 60 Hz (`DwmFlush` steady
+  10 ms) the waitable releases in a 20 / 20 / 10 ms pattern on the CPU side
+  (mean 16.6 ms ≈ 60 fps) while frames still land on consecutive display
+  refreshes. With the primary switched to its 120 Hz mode the cadence is a
+  steady 8.33 ms (240 frames in 2.0 s `RefreshLocked`; 181 frames in 1.5 s
+  moving `Adaptive`; GPU glass ~0.5–1.1 ms mean). The composition cadence
+  follows the primary output: a 100 Hz secondary ran at ~60 fps while the
+  primary was 60 Hz and at 8.33 ms ticks while the primary was 120 Hz.
+  `present_gaps_ms` reports CPU submit ticks, not the display-side interval;
+  scanout on the 100 Hz panel at a 120 Hz compositor cadence was not measured
+  independently.
 - WGC works with the same pacing (waitable is on the swap chain, independent of
   the capture source); after an adaptive fallback WGC returns to its own
   frame-delivery cadence (WGC has no echo/dirty filter).
