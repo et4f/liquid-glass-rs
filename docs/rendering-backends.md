@@ -2,7 +2,7 @@
 
 ## Current backend: D3D11 + DirectComposition (Windows)
 
-`crates/glass-d3d11` is the only backend. It targets Windows 10+ with D3D11
+`crates/liquidglass-d3d11` is the only backend. It targets Windows 10+ with D3D11
 feature level 11.0/11.1 hardware, flip-model composition swap chains and
 DirectComposition. wgpu is deliberately deferred (see
 `decisions/0001-d3d11-first-wgpu-later.md`).
@@ -43,7 +43,7 @@ cost tracks the glass size instead of the screen resolution: on a 2560×1600
 output with an 860×480 panel the blur covers about 1076×696 px at half
 resolution.
 
-Timing: `glass_d3d11::GpuTimer` (module `timer`) brackets frames with a
+Timing: `liquidglass_d3d11::GpuTimer` (module `timer`) brackets frames with a
 `D3D11_QUERY_TIMESTAMP_DISJOINT` query and up to 4 `D3D11_QUERY_TIMESTAMP`
 marks in a ring of 8 slots; `collect` reads finished frames with
 `D3D11_ASYNC_GETDATA_DONOTFLUSH` and returns the milliseconds between marks, so
@@ -77,8 +77,8 @@ use it behind `--stats` (numbers in `performance.md`).
 | Level | Source | Status |
 |---|---|---|
 | 1 | Application's own scene texture (in-app control, same frame) | implemented (`GlassControl::draw`, batch `draw_batch`) |
-| 2 | DXGI Desktop Duplication (full screen, dirty rects) | implemented (`glass-backdrop`) |
-| 3 | Windows Graphics Capture (monitor- or window-scoped fallback) | implemented (`glass-backdrop::wgc::WgcCapture`: `new` for a monitor, `new_for_window` for an `HWND`; `--wgc` / `--wgc-window`); no echo filter |
+| 2 | DXGI Desktop Duplication (full screen, dirty rects) | implemented (`liquidglass-backdrop`) |
+| 3 | Windows Graphics Capture (monitor- or window-scoped fallback) | implemented (`liquidglass-backdrop::wgc::WgcCapture`: `new` for a monitor, `new_for_window` for an `HWND`; `--wgc` / `--wgc-window`); no echo filter |
 | 4 | DWM composition brush, Acrylic/Mica, Magnification/Thumbnail | fallback ideas, not implemented |
 | 5 | Procedural / static texture | used by the playground and tests |
 
@@ -95,10 +95,10 @@ The brief asks to be precise about copies. In this engine:
 - **No cross-device or cross-API sharing** is involved yet. If wgpu is added,
   the D3D11↔wgpu share path must be measured before claiming any cost.
 
-### Capture loop (`glass-overlay` library -> `glass-backdrop` + `glass-d3d11`)
+### Capture loop (`liquidglass-overlay` library -> `liquidglass-backdrop` + `liquidglass-d3d11`)
 
-The orchestration lives in the `glass_overlay` library (`crates/glass-overlay/src/lib.rs`,
-`GlassOverlay`); the `glass-overlay` binary is a thin CLI demo on top of it.
+The orchestration lives in the `liquidglass_overlay` library (`crates/liquidglass-overlay/src/lib.rs`,
+`GlassOverlay`); the `liquidglass-overlay` binary is a thin CLI demo on top of it.
 `GlassOverlay::new(Source::dxgi())?.run()` is the one-line entry; `Source` also
 selects WGC monitor, WGC window by title, or WGC by `HWND`. `pump(timeout_ms)` is
 one step of the loop below and returns a `Step` (kind, changed flag, timings);
@@ -127,7 +127,7 @@ The hardware cursor is tracked through `PointerPosition` and
 size. The cursor is not part of the duplicated image, so changes confined to
 its box never need a copy.
 
-### WGC fallback (`glass-backdrop::wgc::WgcCapture`)
+### WGC fallback (`liquidglass-backdrop::wgc::WgcCapture`)
 
 - `WgcCapture::new(device, context, output_index)` (monitor): `IDXGIOutput` →
   `DesktopCoordinates` centre → `MonitorFromPoint` → `IGraphicsCaptureItemInterop::CreateForMonitor`
@@ -170,7 +170,7 @@ its box never need a copy.
 ### Multi-monitor, DPI, HDR
 
 - The demo is per-monitor DPI aware v2 and works in physical pixels.
-- `glass_backdrop::list_outputs(&device.device)` enumerates the adapter's
+- `liquidglass_backdrop::list_outputs(&device.device)` enumerates the adapter's
   outputs (`EnumOutputs` order) with index, GDI name, desktop rect, primary flag,
   effective DPI (`GetDpiForMonitor(MDT_EFFECTIVE_DPI)`), `BitsPerColor`, HDR flag
   and raw `DXGI_COLOR_SPACE_TYPE` from `IDXGIOutput6::GetDesc1()`. The demo's
@@ -193,7 +193,7 @@ its box never need a copy.
   `R16G16B16A16Float` pixel format. `is_hdr()` reports it. The renderer is told
   how to read the backdrop with `BackdropEncoding::Linear` (no sRGB decode in the
   blur downsample; `BackdropEncoding::Srgb` is the default). Verified without an
-  HDR display by `crates/glass-d3d11/tests/hdr_backdrop.rs`, which renders the
+  HDR display by `crates/liquidglass-d3d11/tests/hdr_backdrop.rs`, which renders the
   same linear colour from an `R16G16B16A16_FLOAT` linear backdrop and from its
   8-bit sRGB encoding and requires the resulting glass pixels to match within
   6/255. In-app scenes are sRGB by default; `GlassControl::with_encodings` sets
@@ -214,7 +214,7 @@ its box never need a copy.
   and refraction to the compositor unclipped. `HdrOutput::Off` keeps the 8-bit
   sRGB swap chain (clips at 1.0). On recovery the policy is re-evaluated; if the
   HDR state changed the overlay swap chain is rebuilt. Verified without an HDR
-  display by `crates/glass-d3d11/tests/hdr_output.rs`: highlights (red 4.0,
+  display by `crates/liquidglass-d3d11/tests/hdr_output.rs`: highlights (red 4.0,
   green 2.0 scRGB) survive both the blur chain and the FP16 swap chain back
   buffer (red > 2.0, alpha 1.0); the SDR path is unchanged; `--hdr-output force`
   on the SDR dev machine renders and presents, and its screenshot (converted
@@ -249,7 +249,7 @@ procedural scene into an offscreen texture, blits it to the window, and draws a
 `--shot PATH`, `--clear` (lighter material), `--stats` (GPU pass times: scene
 blit, merged-ROI blur, glass for both items).
 
-## In-app control path (`glass-d3d11::app::GlassControl`)
+## In-app control path (`liquidglass-d3d11::app::GlassControl`)
 
 - `GlassControl::new(device, scene_w, scene_h)` builds a `GlassRenderer` and a
   premultiplied-alpha blend state (`ONE, INV_SRC_ALPHA`). Both scene and output

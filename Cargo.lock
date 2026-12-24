@@ -50,34 +50,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "glass-backdrop"
+name = "liquidglass-backdrop"
 version = "0.1.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
-name = "glass-core"
+name = "liquidglass-core"
 version = "0.1.0"
 dependencies = [
  "png",
 ]
 
 [[package]]
-name = "glass-d3d11"
+name = "liquidglass-d3d11"
 version = "0.1.0"
 dependencies = [
- "glass-core",
+ "liquidglass-core",
  "windows",
 ]
 
 [[package]]
-name = "glass-overlay"
+name = "liquidglass-overlay"
 version = "0.1.0"
 dependencies = [
- "glass-backdrop",
- "glass-core",
- "glass-d3d11",
+ "liquidglass-backdrop",
+ "liquidglass-core",
+ "liquidglass-d3d11",
  "png",
  "windows",
 ]

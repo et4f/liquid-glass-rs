@@ -1,0 +1,15 @@
+[package]
+name = "liquidglass-d3d11"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Direct3D 11 and DirectComposition renderer for real-time liquid glass on Windows."
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+
+[dependencies]
+liquidglass-core.workspace = true
+windows.workspace = true

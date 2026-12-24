@@ -8,7 +8,7 @@ Measured 2026-12-23 on the development machine:
   indicative, not final).
 - Panel 860×480, overlay window 966×586, output 0.
 
-## CPU reference renderer (`glass-core`, dev profile)
+## CPU reference renderer (`liquidglass-core`, dev profile)
 
 | Case | Time |
 |---|---|
@@ -19,7 +19,7 @@ Measured 2026-12-23 on the development machine:
 
 The CPU renderer is a correctness reference, not a shipping path.
 
-## Desktop overlay (`glass-overlay`, GPU path, dev profile)
+## Desktop overlay (`liquidglass-overlay`, GPU path, dev profile)
 
 Desktop state during measurement: browser animating continuously at ~120 Hz
 (the desktop genuinely changes at that rate, see ADR 0002).
@@ -43,7 +43,7 @@ Other counters from the same runs:
 
 ## Per-frame timing (`--stats`, dev profile)
 
-`glass-overlay --stats` prints three sets of percentiles over the rendered frames:
+`liquidglass-overlay --stats` prints three sets of percentiles over the rendered frames:
 
 - `after-acquire->draw end`: CPU time from the moment `acquire` returns a changed
   frame to the end of `draw_glass` (blur ROI update + glass pass submission).
@@ -78,10 +78,10 @@ small sample counts, so treat them as indicative.
 
 ## GPU pass times (`--stats`, D3D11 timestamp queries)
 
-`glass_d3d11::GpuTimer` wraps the GPU work of a frame with a disjoint query and up
+`liquidglass_d3d11::GpuTimer` wraps the GPU work of a frame with a disjoint query and up
 to 4 timestamp marks, and reads them back asynchronously
 (`D3D11_ASYNC_GETDATA_DONOTFLUSH`) a frame later, so reading never stalls the
-pipeline. `glass-overlay --stats` records 3 marks (blur start, after blur, after
+pipeline. `liquidglass-overlay --stats` records 3 marks (blur start, after blur, after
 glass) → `blur` and `glass` intervals; `inapp-demo --stats` records 4 marks
 (after scene blit, after `blur_items`, after `draw_items`) →
 `scene blit`, `blur`, `glass (2 items)`.
@@ -158,7 +158,7 @@ peak sampled every 100 ms from outside (not private bytes):
 
 ### HDR output (FP16 scRGB swap chain) and the `GlassOverlay` library path — release (2026-12-24)
 
-The demo binary is now a thin CLI over `glass_overlay::GlassOverlay`; the table
+The demo binary is now a thin CLI over `liquidglass_overlay::GlassOverlay`; the table
 above still reflects this code path (same pipeline, same numbers). HDR output was
 compared on the same SDR machine with `--hdr-output force` (FP16 blur chain +
 FP16 `RGB_FULL_G10_NONE_P709` swap chain, DWM converts to SDR):
@@ -220,13 +220,13 @@ Runs on 2026-12-24 with the default DPI-aware scale (output 192 dpi → scale
 ## How to reproduce
 
 ```text
-cargo run -p glass-core --example reference
-cargo run -p glass-core --example static_image_lens
-cargo test -p glass-core --test image_regression
-cargo run -p glass-overlay --bin glass-overlay -- --seconds 10 --trace 5
-cargo run -p glass-overlay --bin glass-overlay -- --seconds 6 --stats
-cargo run -p glass-overlay --bin glass-overlay -- --seconds 6 --wgc --stats
-cargo run -p glass-overlay --bin inapp-demo -- --seconds 4 --stats
+cargo run -p liquidglass-core --example reference
+cargo run -p liquidglass-core --example static_image_lens
+cargo test -p liquidglass-core --test image_regression
+cargo run -p liquidglass-overlay --bin liquidglass-overlay -- --seconds 10 --trace 5
+cargo run -p liquidglass-overlay --bin liquidglass-overlay -- --seconds 6 --stats
+cargo run -p liquidglass-overlay --bin liquidglass-overlay -- --seconds 6 --wgc --stats
+cargo run -p liquidglass-overlay --bin inapp-demo -- --seconds 4 --stats
 ```
 
 CPU share of the overlay binary was sampled from PowerShell with

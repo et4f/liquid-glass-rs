@@ -1,9 +1,9 @@
-# liquid-glass
+# liquid-glass-rs
 
-[![CI](https://github.com/et4f/liquid-glass/actions/workflows/ci.yml/badge.svg)](https://github.com/et4f/liquid-glass/actions/workflows/ci.yml)
+[![CI](https://github.com/et4f/liquid-glass-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/et4f/liquid-glass-rs/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
-[![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](https://github.com/et4f/liquid-glass)
-[![Rust](https://img.shields.io/badge/rust-1.80%2B-000000.svg?logo=rust)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/platform-Windows-0078D6.svg)](https://github.com/et4f/liquid-glass-rs)
+[![Rust](https://img.shields.io/badge/rust-1.85%2B-000000.svg?logo=rust)](Cargo.toml)
 
 Real-time liquid glass for Windows, written in Rust: lensing, colour dispersion,
 frost and rim light, for both in-app controls and desktop overlays.
@@ -14,14 +14,14 @@ frost and rim light, for both in-app controls and desktop overlays.
 
 | Crate | Layer | Purpose |
 |---|---|---|
-| [`glass-core`](crates/glass-core) | optics | SDF shapes, normal field, Snell refraction + dispersion, Schlick Fresnel rim, material ranges, animation, CPU reference renderer. Zero runtime dependencies, no Windows types. |
-| [`glass-d3d11`](crates/glass-d3d11) | GPU render + compositor | HLSL `GlassPS` + half-res ROI blur chain, D3D11 renderer (`BackdropEncoding::Srgb` / `Linear` for HDR float backdrops; `OutputEncoding::Srgb` / `Scrgb` for 8-bit sRGB or FP16 linear HDR composition), `GpuTimer` (D3D11 timestamp queries, async readback), DirectComposition overlay window (`OverlayConfig`: capture exclusion, click-through, FP16 scRGB HDR swap chain, premultiplied flip swap chain, one frame in flight, per-frame back-buffer RTV), `GlassControl` for in-app glass over the app's own scene texture, with a batch API (`GlassItem` / `draw_batch`) that merges the ROIs of many controls into shared blur passes. |
-| [`glass-backdrop`](crates/glass-backdrop) | capture | DXGI Desktop Duplication: dirty/move-rect copies, echo-frame filter, hardware cursor box, output-rect tracking, QPC frame timestamp, HDR float mirror. `list_outputs`: per-output rect, DPI, HDR/color-space info. `wgc::WgcCapture`: Windows Graphics Capture fallback, monitor-scoped (`new`) or window-scoped (`new_for_window`), HDR-aware, frame timestamp mapped to QPC. Capture-loss recovery in the demo for all modes. |
-| [`glass-overlay`](crates/glass-overlay) | runtime library + demos | Library `glass_overlay`: high-level `GlassOverlay` (one line: `GlassOverlay::new(Source::dxgi())?.run()`, or `Source::wgc_monitor()` / `Source::wgc_window("title")` / `Source::wgc_hwnd(hwnd)`; `Config` for material/panel/scale/exclusion/click-through/HDR output; `pump`/`run`/`run_for`; opt-in `Stats`; screenshots; automatic capture-loss recovery and HDR-state swap chain rebuild). Binaries: `glass-overlay` CLI demo, `inapp-demo`, `playground`. Example: `one_liner`. |
+| [`liquidglass-core`](crates/liquidglass-core) | optics | SDF shapes, normal field, Snell refraction + dispersion, Schlick Fresnel rim, material ranges, animation, CPU reference renderer. Zero runtime dependencies, no Windows types. |
+| [`liquidglass-d3d11`](crates/liquidglass-d3d11) | GPU render + compositor | HLSL `GlassPS` + half-res ROI blur chain, D3D11 renderer (`BackdropEncoding::Srgb` / `Linear` for HDR float backdrops; `OutputEncoding::Srgb` / `Scrgb` for 8-bit sRGB or FP16 linear HDR composition), `GpuTimer` (D3D11 timestamp queries, async readback), DirectComposition overlay window (`OverlayConfig`: capture exclusion, click-through, FP16 scRGB HDR swap chain, premultiplied flip swap chain, one frame in flight, per-frame back-buffer RTV), `GlassControl` for in-app glass over the app's own scene texture, with a batch API (`GlassItem` / `draw_batch`) that merges the ROIs of many controls into shared blur passes. |
+| [`liquidglass-backdrop`](crates/liquidglass-backdrop) | capture | DXGI Desktop Duplication: dirty/move-rect copies, echo-frame filter, hardware cursor box, output-rect tracking, QPC frame timestamp, HDR float mirror. `list_outputs`: per-output rect, DPI, HDR/color-space info. `wgc::WgcCapture`: Windows Graphics Capture fallback, monitor-scoped (`new`) or window-scoped (`new_for_window`), HDR-aware, frame timestamp mapped to QPC. Capture-loss recovery in the demo for all modes. |
+| [`liquidglass-overlay`](crates/liquidglass-overlay) | runtime library + demos | Library `liquidglass_overlay`: high-level `GlassOverlay` (one line: `GlassOverlay::new(Source::dxgi())?.run()`, or `Source::wgc_monitor()` / `Source::wgc_window("title")` / `Source::wgc_hwnd(hwnd)`; `Config` for material/panel/scale/exclusion/click-through/HDR output; `pump`/`run`/`run_for`; opt-in `Stats`; screenshots; automatic capture-loss recovery and HDR-state swap chain rebuild). Binaries: `liquidglass-overlay` CLI demo, `inapp-demo`, `playground`. Example: `one_liner`. |
 
 Design docs: [architecture](docs/architecture.md) · [optical model](docs/optical-model.md) ·
 [rendering backends](docs/rendering-backends.md) · [performance](docs/performance.md) ·
-[roadmap](docs/roadmap.md) · [dependency audit](docs/dependency-audit.md) ·
+[roadmap](docs/roadmap.md) · [API review](docs/api-review.md) · [dependency audit](docs/dependency-audit.md) ·
 [reference repos](docs/repo-survey.md) · [ADRs](docs/decisions/).
 
 ## How it works
@@ -31,19 +31,19 @@ Design docs: [architecture](docs/architecture.md) · [optical model](docs/optica
 3. **Glass**: one pixel shader applies analytic rounded-rect SDF, bevel normals, per-channel Snell refraction with dispersion, Schlick Fresnel rim (F0 = 0.04), edge hairline, drop shadow, then encodes sRGB and writes premultiplied alpha into the composition swap chain.
 4. **Relevance filter**: a desktop change that does not touch the glass ROI is copied into the mirror but does not trigger a blur or redraw.
 
-The CPU reference renderer in `glass-core` implements the same equations and is
+The CPU reference renderer in `liquidglass-core` implements the same equations and is
 pinned by unit tests and golden images; the HLSL shader mirrors it.
 
 ## Status
 
 | Area | State |
 |---|---|
-| `glass-core` optics, tests, goldens | done: 28 unit tests, 8 golden images |
-| `glass-d3d11` renderer + overlay window | working; 3 batch-API unit tests, HDR/sRGB backdrop equivalence test, HDR output tests (FP16 scRGB keeps highlights > 1.0; FP16 composition swap chain presents; SDR path unchanged) |
-| `glass-backdrop` DXGI capture with echo filter | working; automatic capture-loss recovery in the demo; HDR float mirror (`is_hdr()`) |
-| `glass-backdrop` WGC (`--wgc` / `--wgc-window TITLE`) | working: monitor and single-window capture, capture-loss recovery, frame timestamp mapped to QPC so capture→present latency is measured for WGC too; no echo filter (use the default exclusion for monitor capture) |
-| `glass-backdrop::list_outputs` + DPI-aware layout | working: per-output rect/DPI/HDR listing (`--list-outputs`); demo scales panel and material by output DPI (`--scale` overrides) |
-| `glass_overlay` library (`GlassOverlay`) + demo + `playground` | working: one-line DXGI/WGC overlay entry, `Config`/`pump`/`run`/`run_for`, built-in `Stats` + `--stats`, screenshots, recovery incl. HDR state change; 4 unit tests (source, HDR policy, scRGB→SDR conversion, report) |
+| `liquidglass-core` optics, tests, goldens | done: 28 unit tests, 8 golden images |
+| `liquidglass-d3d11` renderer + overlay window | working; 3 batch-API unit tests, HDR/sRGB backdrop equivalence test, HDR output tests (FP16 scRGB keeps highlights > 1.0; FP16 composition swap chain presents; SDR path unchanged) |
+| `liquidglass-backdrop` DXGI capture with echo filter | working; automatic capture-loss recovery in the demo; HDR float mirror (`is_hdr()`) |
+| `liquidglass-backdrop` WGC (`--wgc` / `--wgc-window TITLE`) | working: monitor and single-window capture, capture-loss recovery, frame timestamp mapped to QPC so capture→present latency is measured for WGC too; no echo filter (use the default exclusion for monitor capture) |
+| `liquidglass-backdrop::list_outputs` + DPI-aware layout | working: per-output rect/DPI/HDR listing (`--list-outputs`); demo scales panel and material by output DPI (`--scale` overrides) |
+| `liquidglass_overlay` library (`GlassOverlay`) + demo + `playground` | working: one-line DXGI/WGC overlay entry, `Config`/`pump`/`run`/`run_for`, built-in `Stats` + `--stats`, screenshots, recovery incl. HDR state change; 4 unit tests (source, HDR policy, scRGB→SDR conversion, report) |
 | In-app control path (`GlassControl` + `inapp-demo`) | working: glass over the app's own scene texture, premultiplied blend; batch API for many controls (`draw_batch`, 3 ROI-merge unit tests) |
 | Multi-monitor / mixed DPI / HDR | `list_outputs`, `--output INDEX`, per-monitor v2 physical pixels, DPI-scaled panel/material; HDR desktop mirror + linear blur chain + **FP16 scRGB composition swap chain** (`--hdr-output auto|off|force`); verified by tests and `--hdr-output force` on an SDR display; **not** verified on real multi-monitor/mixed-DPI/HDR-display hardware (this machine is a single 200 % SDR output) |
 | C ABI SDK, DWM research crate | planned (Milestone 3/4) |
@@ -72,17 +72,17 @@ path.
 ```rust
 // Desktop overlay in one line: DXGI output 0, regular material, 860x480 DIP panel
 // centred on the output, scaled by its DPI, excluded from capture, HDR output auto.
-glass_overlay::GlassOverlay::new(glass_overlay::Source::dxgi())?.run()?;
+liquidglass_overlay::GlassOverlay::new(liquidglass_overlay::Source::dxgi())?.run()?;
 
 // Any backdrop source: DXGI output N, WGC monitor, WGC first window matching a title,
 // or a specific window handle.
-let mut glass = glass_overlay::GlassOverlay::new(glass_overlay::Source::wgc_window("Notepad"))?;
+let mut glass = liquidglass_overlay::GlassOverlay::new(liquidglass_overlay::Source::wgc_window("Notepad"))?;
 
 // Full control: material, panel, scale, exclusion, click-through, HDR policy.
-use glass_overlay::{Config, GlassOverlay, HdrOutput, Source};
+use liquidglass_overlay::{Config, GlassOverlay, HdrOutput, Source};
 let mut glass = GlassOverlay::with_config(Config {
     source: Source::wgc_monitor(),
-    material: glass_core::Material::regular(),
+    material: liquidglass_core::Material::regular(),
     scale: Some(2.0),
     click_through: true,
     hdr_output: HdrOutput::Auto,
@@ -98,11 +98,11 @@ println!("{}", glass.stats_report());
 
 ```rust
 // Lower-level pieces (what GlassOverlay is built from).
-let device = glass_d3d11::Device::new()?;
-let mut capture = glass_backdrop::DesktopCapture::new(&device.device, &device.context, 0)?;
+let device = liquidglass_d3d11::Device::new()?;
+let mut capture = liquidglass_backdrop::DesktopCapture::new(&device.device, &device.context, 0)?;
 let (w, h) = capture.size();
-let renderer = glass_d3d11::GlassRenderer::new(&device.device, w, h)?;
-let mut overlay = glass_d3d11::Overlay::new(&device.device, x, y, win_w, win_h, true)?;
+let renderer = liquidglass_d3d11::GlassRenderer::new(&device.device, w, h)?;
+let mut overlay = liquidglass_d3d11::Overlay::new(&device.device, x, y, win_w, win_h, true)?;
 // per frame:
 //   capture.acquire(16, &ignore)? -> Frame::Changed, last_copied() touches ROI
 //   renderer.update_blur_roi(&ctx, capture.srv(), material.blur, roi)
@@ -110,40 +110,40 @@ let mut overlay = glass_d3d11::Overlay::new(&device.device, x, y, win_w, win_h, 
 //   overlay.present()
 
 // HDR desktop: linear backdrop encoding, and FP16 scRGB composition output.
-let renderer = glass_d3d11::GlassRenderer::new_with_encodings(
+let renderer = liquidglass_d3d11::GlassRenderer::new_with_encodings(
     &device.device, w, h,
-    glass_d3d11::BackdropEncoding::Linear,
-    glass_d3d11::OutputEncoding::Scrgb,
+    liquidglass_d3d11::BackdropEncoding::Linear,
+    liquidglass_d3d11::OutputEncoding::Scrgb,
 )?;
-let overlay = glass_d3d11::Overlay::new_with(
+let overlay = liquidglass_d3d11::Overlay::new_with(
     &device.device, x, y, win_w, win_h,
-    &glass_d3d11::OverlayConfig { exclude_from_capture: true, hdr: true, click_through: false },
+    &liquidglass_d3d11::OverlayConfig { exclude_from_capture: true, hdr: true, click_through: false },
 )?;
 
 // Window-scoped WGC capture: glass over one window's own pixels.
-let mut capture = glass_backdrop::wgc::WgcCapture::new_for_window(&device.device, &device.context, hwnd)?;
+let mut capture = liquidglass_backdrop::wgc::WgcCapture::new_for_window(&device.device, &device.context, hwnd)?;
 // (same acquire / srv / mirror / last_present_time interface as DesktopCapture)
 
 // Outputs with rect, DPI and HDR info; pick one by geometry and scale the panel.
-let outputs = glass_backdrop::list_outputs(&device.device)?;
+let outputs = liquidglass_backdrop::list_outputs(&device.device)?;
 let dpi = outputs[0].dpi;                       // 96 = 100 %
-let material = glass_core::Material::regular().scaled(dpi as f32 / 96.0);
+let material = liquidglass_core::Material::regular().scaled(dpi as f32 / 96.0);
 ```
 
 ```rust
 // In-app control: glass over your own scene texture (no capture, no extra latency).
 // Scene and output are 8-bit sRGB; use `GlassControl::with_encodings(device, w, h,
 // BackdropEncoding::Linear, OutputEncoding::Scrgb)` for an FP16 linear scRGB scene.
-let control = glass_d3d11::GlassControl::new(&device.device, scene_w, scene_h)?;
-let rect = glass_core::RoundedRect::from_rect(190.0, 130.0, 420.0, 280.0, 40.0);
+let control = liquidglass_d3d11::GlassControl::new(&device.device, scene_w, scene_h)?;
+let rect = liquidglass_core::RoundedRect::from_rect(190.0, 130.0, 420.0, 280.0, 40.0);
 // per frame, after rendering the scene into `scene` (RENDER_TARGET | SHADER_RESOURCE):
 control.blit_scene(&ctx, &scene_srv, backbuffer_rtv, (scene_w, scene_h));
 control.draw(&ctx, &scene_srv, backbuffer_rtv, (scene_w, scene_h), rect, &material);
 // Many controls in one frame share blur passes: overlapping/touching padded ROIs
 // are merged, so two nearby panels cost fewer than two separate blur chains.
 let items = [
-    glass_d3d11::GlassItem::new(panel_rect, &panel),
-    glass_d3d11::GlassItem::new(pill_rect, &pill),
+    liquidglass_d3d11::GlassItem::new(panel_rect, &panel),
+    liquidglass_d3d11::GlassItem::new(pill_rect, &pill),
 ];
 control.draw_batch(&ctx, &scene_srv, backbuffer_rtv, (scene_w, scene_h), &items);
 ```
@@ -152,21 +152,24 @@ control.draw_batch(&ctx, &scene_srv, backbuffer_rtv, (scene_w, scene_h), &items)
 
 ```
 cargo test --workspace
-cargo run -p glass-core --example reference             # CPU reference: out/reference.png
-cargo run -p glass-core --example static_image_lens     # rounded rect + circle: out/static-image-lens.png
-cargo run -p glass-core --example static_image_lens -- --bg photo.png
-cargo run -p glass-overlay --bin glass-overlay           # live desktop glass (excluded from capture)
-cargo run -p glass-overlay --example one_liner -- dxgi   # one-line library entry (also: wgc | window:TITLE)
-cargo run -p glass-overlay --bin inapp-demo              # in-app glass over an offscreen scene, Esc to quit
-cargo run -p glass-overlay --bin playground              # live parameter tuning, Esc to quit
+cargo run -p liquidglass-core --example reference             # CPU reference: out/reference.png
+cargo run -p liquidglass-core --example static_image_lens     # rounded rect + circle: out/static-image-lens.png
+cargo run -p liquidglass-core --example static_image_lens -- --bg photo.png
+cargo run -p liquidglass-overlay --bin liquidglass-overlay           # live desktop glass (excluded from capture)
+cargo run -p liquidglass-overlay --example one_liner -- dxgi   # one-line library entry (also: wgc | window:TITLE)
+cargo run -p liquidglass-overlay --bin inapp-demo              # in-app glass over an offscreen scene, Esc to quit
+cargo run -p liquidglass-overlay --bin playground              # live parameter tuning, Esc to quit
 ```
 
 Demo flags: `--seconds N` `--output INDEX` `--list-outputs` (print outputs with rect/DPI/HDR and exit) `--scale F` (DPI scale override; default = output DPI / 96) `--wgc` (WGC monitor capture) `--wgc-window TITLE` (WGC capture of the first visible window whose title contains TITLE) `--hdr-output auto|off|force` (HDR composition policy) `--no-exclude` `--click-through` (let clicks pass to windows below) `--shot PATH` `--dump-mirror PATH` `--trace N` `--no-render` `--simulate-lost-after SECONDS` (exercise capture recovery) `--stats` (per-frame CPU time, GPU blur/glass pass times, capture→present latency and present cadence P50/P95/P99 on exit). `inapp-demo` takes `--seconds N` `--shot PATH` `--clear` `--stats`.
-Goldens: `UPDATE_GOLDEN=1 cargo test -p glass-core --test image_regression` (`$env:UPDATE_GOLDEN='1'` in PowerShell).
+Goldens: `UPDATE_GOLDEN=1 cargo test -p liquidglass-core --test image_regression` (`$env:UPDATE_GOLDEN='1'` in PowerShell).
 
-Requires a stable Rust toolchain (MSRV 1.80, `windows` crate and MSVC target) with
-Visual Studio C++ Build Tools. All public items are documented (`missing_docs` is
-a warning and CI treats warnings as errors): `cargo doc --workspace --no-deps`.
+Requires Rust **1.85** or newer (`windows` 0.101 uses the 2024 edition and declares
+1.85 as its MSRV), the MSVC target and Visual Studio C++ Build Tools. All public
+items are documented (`missing_docs` is a warning and CI treats warnings as
+errors): `cargo doc --workspace --no-deps`. The `png` dependency is an optional
+`cli` feature (on by default) of `liquidglass-overlay`, used only by its demo
+binaries; library users can set `default-features = false`.
 
 ```
 cargo fmt --all --check

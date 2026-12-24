@@ -1,0 +1,34 @@
+[package]
+name = "liquidglass-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One-call liquid-glass overlays and controls for Windows desktop apps (desktop or window backdrop)."
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+
+[features]
+default = ["cli"]
+# The demo binaries (screenshots via `--shot` / `--dump-mirror`); pulls in `png`.
+# The library itself never needs it: `default-features = false`.
+cli = ["dep:png"]
+
+[dependencies]
+liquidglass-backdrop.workspace = true
+liquidglass-core.workspace = true
+liquidglass-d3d11.workspace = true
+png = { version = "0.17", optional = true }
+windows.workspace = true
+
+[[bin]]
+name = "liquidglass-overlay"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "inapp-demo"
+path = "src/bin/inapp-demo.rs"
+required-features = ["cli"]

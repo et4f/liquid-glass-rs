@@ -10,7 +10,7 @@ description. Source code was read only for reference; nothing was copied.
 | Repository | Stars | License | Last push | What it is | Decision |
 |---|---|---|---|---|---|
 | `han1548772930/liquid-glass` | 12 | **none** (no SPDX id) | 2026-07-31 | "windows liquid glass" | Reference only. **No license = all rights reserved; no code may be reused.** Studied for feature ideas. |
-| `RobbyV2/dxgi-capture-rs` | 12 | MIT | 2026-04-07 | "Screen capturing with DXGI for Windows in Rust" | Reference for capture API usage. Our `glass-backdrop` was written directly against `windows-rs`; not vendored. |
+| `RobbyV2/dxgi-capture-rs` | 12 | MIT | 2026-04-07 | "Screen capturing with DXGI for Windows in Rust" | Reference for capture API usage. Our `liquidglass-backdrop` was written directly against `windows-rs`; not vendored. |
 | `DreY85/OpenFluidGlass` | 30 | **GPL-3.0** | 2026-12-15 | Real refraction for Windows glass, fork of OpenGlass | Algorithm study only (DWM-side refraction). GPL code must not enter this MIT/Apache workspace. |
 | `ALTaleX531/OpenGlass` | 832 | **GPL-3.0** | 2026-12-08 | "Aero Glass For Windows 10+" (DWM) | Milestone 4 research only. Not a dependency, no code copied. |
 

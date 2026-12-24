@@ -8,10 +8,10 @@
 
 | Crate | Version | License | Used by | Notes |
 |---|---|---|---|---|
-| `windows` | 0.101.0 | MIT OR Apache-2.0 | `glass-d3d11`, `glass-backdrop`, `glass-overlay` | official Microsoft Rust bindings, generated from Win32 metadata. Cargo features enabled in the workspace root: `Win32_Foundation`, `Win32_Graphics_Direct3D11`, `Win32_Graphics_Dxgi`, `Win32_Graphics_Dxgi_Common`, `Win32_Graphics_DirectComposition`, `Win32_System_LibraryLoader`, `Win32_System_Performance`, `Win32_System_Threading`, `Win32_System_WindowsProgramming` (for `QueryInterruptTime`, WGC latency mapping), `Win32_UI_HiDpi` (incl. `GetDpiForMonitor`), `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi` (monitor/cursor helpers), plus the WinRT set used by `glass-backdrop::wgc` (`Foundation`, `Graphics`, `Graphics_Capture`, `Graphics_DirectX`, `Graphics_DirectX_Direct3D11`, `Win32_System_WinRT`, `Win32_System_WinRT_Direct3D11`, `Win32_System_WinRT_Graphics`, `Win32_System_WinRT_Graphics_Capture`). Adding the WGC fallback introduced **no new crates**, only more features of the same `windows` crate. The HDR output path (FP16 scRGB swap chain: `IDXGISwapChain3::SetColorSpace1`, `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, `DXGI_FORMAT_R16G16B16A16_FLOAT`, `DestroyWindow`, `PostQuit`-free message pumping) and the `glass_overlay` library API also added **no new crates and no new features**. |
-| `png` | 0.17.16 | MIT OR Apache-2.0 | `glass-core` (dev), `glass-overlay` binary only (CLI `--shot`, `--dump-mirror`); the `glass_overlay` library itself does not use it | PNG encode/decode for examples, golden tests, screenshots |
+| `windows` | 0.101.0 | MIT OR Apache-2.0 | `liquidglass-d3d11`, `liquidglass-backdrop`, `liquidglass-overlay` | official Microsoft Rust bindings, generated from Win32 metadata. Cargo features enabled in the workspace root: `Win32_Foundation`, `Win32_Graphics_Direct3D11`, `Win32_Graphics_Dxgi`, `Win32_Graphics_Dxgi_Common`, `Win32_Graphics_DirectComposition`, `Win32_System_LibraryLoader`, `Win32_System_Performance`, `Win32_System_Threading`, `Win32_System_WindowsProgramming` (for `QueryInterruptTime`, WGC latency mapping), `Win32_UI_HiDpi` (incl. `GetDpiForMonitor`), `Win32_UI_WindowsAndMessaging`, `Win32_Graphics_Dwm`, `Win32_Graphics_Gdi` (monitor/cursor helpers), plus the WinRT set used by `liquidglass-backdrop::wgc` (`Foundation`, `Graphics`, `Graphics_Capture`, `Graphics_DirectX`, `Graphics_DirectX_Direct3D11`, `Win32_System_WinRT`, `Win32_System_WinRT_Direct3D11`, `Win32_System_WinRT_Graphics`, `Win32_System_WinRT_Graphics_Capture`). Adding the WGC fallback introduced **no new crates**, only more features of the same `windows` crate. The HDR output path (FP16 scRGB swap chain: `IDXGISwapChain3::SetColorSpace1`, `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`, `DXGI_FORMAT_R16G16B16A16_FLOAT`, `DestroyWindow`, `PostQuit`-free message pumping) and the `liquidglass_overlay` library API also added **no new crates and no new features**. |
+| `png` | 0.17.16 | MIT OR Apache-2.0 | `liquidglass-core` (dev only), `liquidglass-overlay` optional feature `cli` (on by default, needed only by the `liquidglass-overlay` and `inapp-demo` binaries for `--shot` / `--dump-mirror`); library consumers can use `default-features = false` and never build it | PNG encode/decode for examples, golden tests, screenshots |
 
-`glass-core` has **no** runtime dependencies (`[dependencies]` is empty), so the
+`liquidglass-core` has **no** runtime dependencies (`[dependencies]` is empty), so the
 optics crate is platform-independent and audit-trivial.
 
 ## Transitive dependencies
@@ -41,8 +41,8 @@ optics crate is platform-independent and audit-trivial.
 
 1. Check the crate's `license` field and the actual LICENSE file; record version,
    license and reason here before adding it.
-2. No GPL/LGPL/AGPL/SSPL in `glass-core`, `glass-render`, `glass-sdk`.
+2. No GPL/LGPL/AGPL/SSPL in `liquidglass-core`, `liquidglass-render`, `liquidglass-sdk`.
    Research-only tools may live outside the workspace.
-3. Prefer zero dependencies in `glass-core`; platform crates stay behind the
-   `glass-d3d11` / `glass-backdrop` boundary.
+3. Prefer zero dependencies in `liquidglass-core`; platform crates stay behind the
+   `liquidglass-d3d11` / `liquidglass-backdrop` boundary.
 4. Re-run this audit at every milestone and before the first crates.io release.

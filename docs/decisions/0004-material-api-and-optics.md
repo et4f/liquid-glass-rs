@@ -12,7 +12,7 @@ and lightness of the core.
 
 ## Decision
 
-1. **Type name and fields.** Keep `glass_core::Material` (shorter, already used
+1. **Type name and fields.** Keep `liquidglass_core::Material` (shorter, already used
    by CPU reference, golden tests and shader packing). Field mapping to the
    draft is documented in `docs/optical-model.md`. `edge_width → bevel`,
    `edge_highlight → rim_light/rim_shadow`, `tint[4] → tint[3] + tint_amount`.

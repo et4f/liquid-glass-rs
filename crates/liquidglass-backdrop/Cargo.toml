@@ -1,0 +1,14 @@
+[package]
+name = "liquidglass-backdrop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Desktop capture backdrops for liquid glass: DXGI Desktop Duplication and Windows Graphics Capture."
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+
+[dependencies]
+windows.workspace = true

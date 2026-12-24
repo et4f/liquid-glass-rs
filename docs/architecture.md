@@ -8,31 +8,31 @@ backend never depends on how the backdrop is produced, and system integration
 ## Layers and crates
 
 ```text
-                       glass-core
+                       liquidglass-core
         optics / material / geometry / normal / fresnel / animation
                        (no OS dependencies, zero third-party crates)
                               |
               +---------------+----------------+
               |                                |
-        glass-d3d11                       glass-backdrop
+        liquidglass-d3d11                       liquidglass-backdrop
   HLSL shader + D3D11 renderer      DXGI Desktop Duplication capture
   + DirectComposition overlay       (dirty rects, echo filter, pointer box)
               |                                |
               +---------------+----------------+
                               |
-                        glass-overlay
-       desktop runtime library `glass_overlay` (GlassOverlay, one-line entry:
+                        liquidglass-overlay
+       desktop runtime library `liquidglass_overlay` (GlassOverlay, one-line entry:
         DXGI or WGC source, recovery, stats, HDR output policy) + CLI demo
        material playground (playground binary) / one_liner example
 ```
 
 | Brief's layer | This workspace | Notes |
 |---|---|---|
-| `glass-core` | `crates/glass-core` | identical boundary: no Windows types, pure `f32` math |
-| `glass-shader` + `glass-render` + `glass-compositor` | `crates/glass-d3d11` (`shader.rs`, `render.rs`, `overlay.rs`) | one D3D11 backend for now; split into separate crates when a second backend (wgpu) or a second compositor exists |
-| `glass-capture` | `crates/glass-backdrop` | DXGI Desktop Duplication primary, Windows Graphics Capture (`wgc::WgcCapture`) fallback |
-| `glass-runtime` | `crates/glass-overlay` | library `glass_overlay`: `GlassOverlay::new(Source::dxgi/wgc_monitor/wgc_window/wgc_hwnd)?.run()`, `Config`, `pump`/`run`/`run_for`, `Step`, `Stats`, recovery; plus the demo binaries (`glass-overlay`, `inapp-demo`, `playground`) and the `one_liner` example |
-| `glass-sdk` (C ABI) | not created | planned after the Rust API is stable (Milestone 3) |
+| `liquidglass-core` | `crates/liquidglass-core` | identical boundary: no Windows types, pure `f32` math |
+| `liquidglass-shader` + `liquidglass-render` + `liquidglass-compositor` | `crates/liquidglass-d3d11` (`shader.rs`, `render.rs`, `overlay.rs`) | one D3D11 backend for now; split into separate crates when a second backend (wgpu) or a second compositor exists |
+| `liquidglass-capture` | `crates/liquidglass-backdrop` | DXGI Desktop Duplication primary, Windows Graphics Capture (`wgc::WgcCapture`) fallback |
+| `liquidglass-runtime` | `crates/liquidglass-overlay` | library `liquidglass_overlay`: `GlassOverlay::new(Source::dxgi/wgc_monitor/wgc_window/wgc_hwnd)?.run()`, `Config`, `pump`/`run`/`run_for`, `Step`, `Stats`, recovery; plus the demo binaries (`liquidglass-overlay`, `inapp-demo`, `playground`) and the `one_liner` example |
+| `liquidglass-sdk` (C ABI) | not created | planned after the Rust API is stable (Milestone 3) |
 | `glass-dwm` | not created | optional, experimental, never a dependency of the crates above (Milestone 4) |
 
 The rename/merge is recorded in `decisions/0003-crate-layout-and-naming.md`.
@@ -53,7 +53,7 @@ desktop (DWM composed) --DXGI Desktop Duplication--> acquired frame + dirty/move
               (premultiplied, flip,         Fresnel rim, shadow, linear->sRGB)
                1 frame in flight)                    ^
                                                      |
-                                       glass-core: same equations on the CPU
+                                       liquidglass-core: same equations on the CPU
                                        (unit tests, golden images, reference PNGs)
 ```
 
@@ -72,12 +72,12 @@ Key rules:
   `hdr: true`) the backdrop is the FP16 scRGB mirror (no decode), the blur chain is
   FP16 linear and the final pass writes linear scRGB to an FP16
   `DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709` swap chain without clipping at 1.0.
-  `glass-core` converts with `from_srgb8` / `to_srgb8` (SDR path only).
+  `liquidglass-core` converts with `from_srgb8` / `to_srgb8` (SDR path only).
 
 ## Data flow: in-app control (implemented)
 
 The same `GlassPS` samples a texture the application rendered itself. `GlassControl`
-(`glass-d3d11::app`) owns a `GlassRenderer` sized to the scene texture and blends the
+(`liquidglass-d3d11::app`) owns a `GlassRenderer` sized to the scene texture and blends the
 glass over the target in the same frame, so there is no capture and no extra frame of
 latency:
 
@@ -99,11 +99,11 @@ app scene texture (BGRA8, RENDER_TARGET | SHADER_RESOURCE)
 
 ## Planned layers
 
-- `glass-overlay`: multi-output placement (one `GlassOverlay` per output) and
+- `liquidglass-overlay`: multi-output placement (one `GlassOverlay` per output) and
   paced present at a fixed refresh; fine-grained per-control scissor when merged
   ROIs are large and controls are few. `GlassControl::with_encodings` selects the
   scene and output encodings (`OutputEncoding::Scrgb` writes linear scRGB into an
   FP16 target); the app owns that target, so no swap chain is created here.
 - `glass-wgpu`: generic backend, added only after measuring real interop cost.
-- `glass-sdk`: C ABI on top of the Rust API.
+- `liquidglass-sdk`: C ABI on top of the Rust API.
 - `glass-dwm`: separate, opt-in, build-specific experiments. Never linked into the core.

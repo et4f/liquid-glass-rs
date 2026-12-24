@@ -14,7 +14,7 @@ force everything into a cross-platform abstraction on day one. Candidates:
 
 ## Decision
 
-Start with native D3D11. Keep the optics (`glass-core`) and the shader model
+Start with native D3D11. Keep the optics (`liquidglass-core`) and the shader model
 free of any graphics API; add wgpu only after a prototype measures the real
 cost of sharing textures between the capture path and a wgpu device.
 

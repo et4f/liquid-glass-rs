@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
-members = ["crates/glass-core", "crates/glass-d3d11", "crates/glass-backdrop", "crates/glass-overlay"]
+members = ["crates/liquidglass-core", "crates/liquidglass-d3d11", "crates/liquidglass-backdrop", "crates/liquidglass-overlay"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/et4f/liquid-glass"
+repository = "https://github.com/et4f/liquid-glass-rs"
 readme = "README.md"
 keywords = ["liquid-glass", "windows", "direct3d11", "directcomposition", "backdrop"]
 categories = ["gui", "graphics", "rendering", "os::windows-apis"]
 
 [workspace.dependencies]
-glass-core = { path = "crates/glass-core" }
-glass-d3d11 = { path = "crates/glass-d3d11" }
-glass-backdrop = { path = "crates/glass-backdrop" }
+liquidglass-core = { path = "crates/liquidglass-core", version = "0.1.0" }
+liquidglass-d3d11 = { path = "crates/liquidglass-d3d11", version = "0.1.0" }
+liquidglass-backdrop = { path = "crates/liquidglass-backdrop", version = "0.1.0" }
 windows = { version = "0.101", features = [
     "Foundation",
     "Graphics",

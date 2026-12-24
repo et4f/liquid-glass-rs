@@ -7,8 +7,8 @@ lensing is a displacement of the backdrop sample computed from the bevel
 normal. It is not a full 3D ray tracer and does not claim to be physically
 exact in every scene.
 
-All equations live in `crates/glass-core` and are mirrored one-to-one in
-`crates/glass-d3d11/src/shader.rs` (`GlassPS`). The CPU version is the
+All equations live in `crates/liquidglass-core` and are mirrored one-to-one in
+`crates/liquidglass-d3d11/src/shader.rs` (`GlassPS`). The CPU version is the
 reference: tests and golden images pin its behaviour.
 
 ## Coordinate system and units
