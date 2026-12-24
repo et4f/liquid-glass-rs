@@ -185,8 +185,6 @@ FP16 `RGB_FULL_G10_NONE_P709` swap chain, DWM converts to SDR):
 
 ## Window capture, WGC latency and DPI-scaled panel (dev profile)
 
-## Window capture, WGC latency and DPI-scaled panel (dev profile)
-
 Runs on 2026-12-24 with the default DPI-aware scale (output 192 dpi → scale
 2.0, panel 1720×960 in a 1928×1168 window) unless noted:
 
@@ -207,13 +205,43 @@ Runs on 2026-12-24 with the default DPI-aware scale (output 192 dpi → scale
   (WGC run), blur from 0.13 ms to 0.54 / 0.27 ms.
 - `--scale 1` restores the 860×480 panel (same as the earlier tables).
 
+## Multi-monitor, mixed DPI (release, 2026-12-24)
+
+Two SDR outputs: `[0]` 2560×1600 at (0, 0), primary, 192 dpi (scale 2.0, panel
+1720×960, window 1928×1168); `[1]` 2560×1440 at (2560, −706), 120 dpi (scale
+1.25, panel 1075×600, window 1207×732). Intel Arc integrated graphics, 3 s runs
+(6 s for the two-process run). A 3D application was animating on output 1 during
+these runs.
+
+| Run | Rendered / changed | capture→present P50 / P95 / P99 | GPU blur / glass / total P50 | Cadence P50 |
+|---|---|---|---|---|
+| `--output 0` DXGI, 3 s | 52 / 107 | 0.4 / 0.9 / 8.1 ms | 0.46 / 0.58 / 1.09 ms | 21.6 ms |
+| `--output 1` DXGI, 3 s | 179 / 179 | 0.3 / 0.6 / 3.9 ms | 0.18 / 7.10 / 7.28 ms | 19.9 ms (~59.7 fps) |
+| `--output 1` DXGI, `--hdr-output force`, 3 s | 178 / 178 | 0.3 / 0.7 / 1.0 ms | 0.19 / 8.52 / 8.69 ms | 19.9 ms (~59.7 fps) |
+| `--output 1` DXGI, loss at 1 s, 4 s | 242 / 242, 1 recovery | 0.3 / 0.5 / 0.8 ms | 0.18 / 7.22 / 7.40 ms | 19.9 ms (~60.2 fps) |
+| `--output 1` WGC monitor, 3 s | 152 / 152 | 0.2 / 0.4 / 1.0 ms | 0.18 / 0.24 / 0.43 ms | 20.0 ms (~50 fps) |
+| `--output 0` WGC monitor, 3 s | 147 / 147 | 0.2 / 0.5 / 0.7 ms | 0.26 / 0.38 / 0.67 ms | 19.9 ms (~48 fps) |
+| both outputs at once (2 processes), 6 s | 62/180 + 357/357 | — (p50 0.3 ms both) | 0.51/0.58 + 0.18/6.91 | 35.8 ms + 19.2 ms |
+
+- Per-output placement matches the host output: the window centre equals the
+  output rect centre on both outputs (including the secondary's negative Y), and
+  `--scale 1` on output 1 gives the expected 966×586 window at (3357, −279).
+- The high GPU glass P50 on output 1 (7 ms in DXGI runs, 0.24 ms in the WGC run
+  on the same output and the same window) is GPU-queue wait from the animating
+  3D application on that output, the same effect as the shared-GPU tails noted
+  above; it is not a cost of the secondary output, the 125 % scaling or the FP16
+  swap chain (`--hdr-output force` has the same numbers as the SDR run).
+- Both simultaneous processes exited with code 0 and reported 0 capture
+  recoveries; neither overlay appeared in the other's capture (each captures
+  only its own output, and both are excluded from capture).
+
 ## Not yet measured (open items)
 
 - Paced present→present at a fixed refresh rate independent of desktop changes.
 - GPU timestamp query overhead isolated (one disjoint + three timestamp queries
   per frame).
-- Real multi-monitor / mixed-DPI / HDR display configurations (dev machine: one
-  2560×1600 SDR output at 200 %).
+- A real HDR display configuration (dev machine: two 2560-wide SDR outputs,
+  200 % + 125 %; HDR output was only exercised through `--hdr-output force`).
 - GPU memory (Windows GPU process accounting not sampled; working set reported
   above is system memory).
 

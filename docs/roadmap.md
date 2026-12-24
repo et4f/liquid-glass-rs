@@ -63,11 +63,14 @@ Status as of 2026-12-23.
       (rect, primary, DPI, bits per color, HDR, color space), demo `--list-outputs`;
       `Material::scaled` + `--scale F` (default = host output DPI / 96), panel
       logical size kept across 100/150/200 % scaling.
-- [ ] Multi-output simultaneous overlays (one overlay per output) and moving the
-      layout across outputs of different DPI; negative virtual-desktop
-      coordinates for secondary outputs. (Conversion code is output-rect
-      relative; not verified on real multi-monitor hardware — the dev machine
-      has one output.)
+- [x] Multi-output overlays and mixed-DPI layout: verified on a 2-output setup
+      (2560×1600 @ 200 % at (0, 0) + 2560×1440 @ 125 % at (2560, −706), both SDR):
+      `--output 0/1` on DXGI and WGC monitor capture, scale from the host output
+      DPI (2.0 / 1.25), panel centred on the host output, negative virtual-desktop
+      coordinates, capture-loss recovery on the secondary output, `--hdr-output
+      force` (FP16 scRGB) on the secondary output, and two `--output` processes
+      running at the same time (one `GlassOverlay` per output). There is no
+      single-process multi-output API: one instance owns one output.
 - [x] HDR desktop backdrops: `R16G16B16A16_FLOAT` scRGB mirror in `DesktopCapture`
       (format taken from output color space, re-created from the first frame's
       actual format) and in `WgcCapture` (monitor; window capture stays 8-bit);
@@ -108,9 +111,10 @@ Status as of 2026-12-23.
       (`enable_stats`, `stats_report`), `request_screenshot`/`take_screenshot`,
       `mirror_rgba8`, `info()`, `simulate_capture_loss`; recovery (including HDR
       swap chain rebuild) moves into the library. The `liquidglass-overlay` binary is now
-      a thin CLI demo over it; `one_liner` example; 4 library unit tests. Not yet
-      frozen as a stable API; multi-output (several `GlassOverlay` instances) and a
-      host-owned vsync/paced present are still open.
+      a thin CLI demo over it; `one_liner` example; 4 library unit tests. API
+      reviewed for 0.1.0 (`docs/api-review.md`); several `GlassOverlay` instances
+      (one per output) running concurrently was verified on two outputs; a
+      host-owned vsync/paced present is still open.
 
 ## Milestone 3 — SDK
 

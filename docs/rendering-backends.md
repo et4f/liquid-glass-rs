@@ -185,7 +185,20 @@ its box never need a copy.
   fixed physical size. The overlay window itself is positioned with physical
   desktop coordinates (`SetWindowPos`), so negative virtual-desktop coordinates of
   secondary outputs left/above the primary work in the same conversion.
-  Not exercised on a real second monitor here (single-output machine).
+- Multi-monitor test (2026-12-24, two outputs, mixed DPI, both SDR): output 0 is
+  2560×1600 at (0, 0), 200 % (panel 1720×960, window 1928×1168 at (316, 216));
+  output 1 is 2560×1440 at (2560, −706), 125 % (panel 1075×600, window 1207×732
+  at (3236, −352) — negative Y). For both outputs the window centre equals the
+  host output rect centre (output 1: (3839.5, 14) vs (3840, 14)), the shadow
+  margin scales with the DPI (104 px per side at 2.0, 66 px at 1.25), and
+  `--scale 1` on the 125 % output gives the logical 860×480 panel in a 966×586
+  window at (3357, −279). DXGI and WGC monitor capture were run on each output
+  (WGC screenshots match the DXGI ones), a capture loss simulated on output 1
+  recovered back to output 1 at (2560, −706), `--hdr-output force` (FP16 scRGB
+  swap chain) rendered and presented on output 1, and two overlay processes
+  (`--output 0` and `--output 1`) ran at the same time for 6 s with both exiting
+  cleanly. One process = one `GlassOverlay` = one output; multi-output means one
+  instance per output.
 - HDR backdrops: an HDR output (color space scRGB G10 or HDR10 PQ) is captured
   as `R16G16B16A16_FLOAT` scRGB-linear: `DesktopCapture` picks the mirror format
   from the output color space and re-creates the mirror if the first frame's

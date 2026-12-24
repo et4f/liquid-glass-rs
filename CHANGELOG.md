@@ -37,9 +37,10 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
 
 ### Known limitations
 
-- HDR output and multi-monitor / mixed-DPI hardware were not verified on real
-  HDR or multi-monitor hardware (developed on a single 200 % SDR output; the HDR
-  composition path is exercised via `--hdr-output force`).
+- A real HDR display (wide luminance range, SDR-white brightness mapping) was not
+  verified; both test outputs are SDR and the HDR composition path is exercised
+  through `--hdr-output force` only. Multi-monitor and mixed-DPI layout were
+  verified on a two-output setup (2560×1600 @ 200 % + 2560×1440 @ 125 %).
 - No DWM hook: only public APIs (D3D11, DirectComposition, DXGI, WGC) are used.
 
 [0.1.0]: https://github.com/et4f/liquid-glass-rs/releases/tag/v0.1.0
