@@ -86,8 +86,10 @@ use it behind `--stats` (numbers in `performance.md`).
 
 The brief asks to be precise about copies. In this engine:
 
-- **No CPU pixel readback** in the frame path: the only readbacks are the
-  diagnostic `--shot` / `--dump-mirror` helpers, which stall the pipeline once.
+- **No CPU pixel readback** of the desktop in the frame path: the only
+  readbacks are the diagnostic `--shot` / `--dump-mirror` helpers. The one
+  exception is echo verification (below): a 4-byte "did anything differ" flag
+  read back on frames that would otherwise have been dismissed as an echo.
 - **GPU-internal copy**: Desktop Duplication hands over a GPU texture; we copy
   only the dirty rectangles into our own mirror texture with
   `CopySubresourceRegion` on the same device and context. This is cheap but it
@@ -107,10 +109,16 @@ one step of the loop below and returns a `Step` (kind, changed flag, timings);
 1. `AcquireNextFrame(timeout)` on the duplication object.
 2. `LastPresentTime == 0` → pointer-only frame, release and skip.
 3. Read dirty rects (`GetFrameDirtyRects`) and move rects (`GetFrameMoveRects`).
-4. Process move destinations, then dirty rects: clamp to the output, skip any
-   rect fully inside the ignore set (overlay window box + hardware cursor box),
-   copy the rest with `CopySubresourceRegion`.
-5. If nothing was copied → `Frame::Echo` (own presentation echoed back) → skip.
+4. Process move destinations, then dirty rects: clamp to the output, hold back
+   any rect fully inside the ignore set (overlay window box + hardware cursor
+   box), copy the rest with `CopySubresourceRegion`.
+5. If nothing was copied and some rects were held back: when content
+   verification is on (`set_verify_ignored_changes(true)`, i.e.
+   `exclude_from_capture` is on) a compute pass compares the held-back rects of
+   the duplicated surface with the mirror bit for bit. Identical → `Frame::Echo`
+   (own presentation echoed back) → skip. Any differing pixel → real change
+   underneath the overlay: copy those rects and report `Frame::Changed`.
+   With verification off, held-back rects are simply skipped as before.
    If at least one rect was copied → `Frame::Changed`; the caller tests whether
    any copied rect intersects the glass ROI and only then re-blurs and redraws.
 6. `DXGI_ERROR_ACCESS_LOST` is reported by `is_access_lost`. `GlassOverlay`

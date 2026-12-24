@@ -24,9 +24,12 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   (single and batch `draw_batch` API) for glass over an application's own scene
   texture.
 - **liquidglass-backdrop**: DXGI Desktop Duplication capture (dirty/move-rect
-  copies, echo-frame filter, hardware cursor box, output-rect tracking, QPC frame
-  timestamp, HDR float mirror), Windows Graphics Capture fallback for monitors
-  and single windows, `list_outputs` with per-output rect/DPI/HDR info.
+  copies, echo-frame filter with optional GPU content verification —
+  `DesktopCapture::set_verify_ignored_changes` compares ignored rects bit for
+  bit against the mirror so real changes underneath the overlay are not lost —
+  hardware cursor box, output-rect tracking, QPC frame timestamp, HDR float
+  mirror), Windows Graphics Capture fallback for monitors and single windows,
+  `list_outputs` with per-output rect/DPI/HDR info.
 - **liquidglass-overlay**: one-call `GlassOverlay` API (`Source::{dxgi, wgc_monitor,
   wgc_window, wgc_hwnd}`, `Config`, `HdrOutput`, `pump`/`run`/`run_for`, `Stats`,
   screenshots, automatic capture-loss recovery) plus the `liquidglass-overlay` CLI
@@ -34,6 +37,16 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
 - Docs (`README.md`, `docs/`), tests (unit, GPU, HDR, image regression goldens),
   CI (fmt, clippy, test, msrv, docs, release build), dual MIT OR Apache-2.0
   licensing.
+
+### Fixed
+
+- Glass overlay no longer freezes inside its own panel when content underneath
+  it changes (typing in a window below, an IME candidate list appearing or
+  disappearing, an animation): ignored-rect content verification copies those
+  frames and re-renders, so a vanished IME candidate is no longer left baked into
+  the glass. Enabled automatically for `GlassOverlay` when `exclude_from_capture`
+  is on; `--no-exclude` keeps the previous rectangle-only behaviour.
+- Echo filter no longer counts verified real changes as skipped rectangles.
 
 ### Known limitations
 

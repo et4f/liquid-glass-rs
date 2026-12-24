@@ -42,6 +42,11 @@ Status as of 2026-12-23.
 ## Milestone 2 — Windows desktop runtime
 
 - [x] DXGI Desktop Duplication capture with dirty-rect copies and echo filter.
+      Ignored-rect content verification (`set_verify_ignored_changes`, GPU
+      compute bit-exact compare, on by default for `GlassOverlay` when
+      `exclude_from_capture` is on): real changes underneath the overlay
+      (typing, IME candidate list, animation) are copied and rendered instead
+      of freezing the mirror; confirmed echoes are still dropped.
 - [x] GPU texture path, no per-frame CPU readback.
 - [x] Transparent top-most overlay window + DirectComposition swap chain,
       one frame in flight.

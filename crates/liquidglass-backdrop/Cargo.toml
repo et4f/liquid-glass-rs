@@ -12,3 +12,6 @@ repository.workspace = true
 
 [dependencies]
 windows.workspace = true
+
+[dev-dependencies]
+liquidglass-d3d11 = { path = "../liquidglass-d3d11" }

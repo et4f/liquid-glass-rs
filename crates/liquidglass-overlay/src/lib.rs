@@ -396,13 +396,16 @@ enum CapturedSource {
 }
 
 impl CapturedSource {
-    fn open(device: &Device, spec: &Source) -> windows::core::Result<Self> {
+    fn open(device: &Device, spec: &Source, verify_ignored: bool) -> windows::core::Result<Self> {
         match spec {
-            Source::Dxgi { output } => Ok(Self::Dxgi(DesktopCapture::new(
-                &device.device,
-                &device.context,
-                *output,
-            )?)),
+            Source::Dxgi { output } => {
+                let mut capture = DesktopCapture::new(&device.device, &device.context, *output)?;
+                // The overlay is hidden from capture, so the duplicated surface holds
+                // the real desktop below it: compare ignored rects instead of dropping
+                // changes underneath the overlay.
+                capture.set_verify_ignored_changes(verify_ignored);
+                Ok(Self::Dxgi(capture))
+            }
             Source::WgcMonitor { output } => Ok(Self::Wgc(WgcCapture::new(
                 &device.device,
                 &device.context,
@@ -771,7 +774,7 @@ impl GlassOverlay {
         set_dpi_awareness();
         let device = Device::new()?;
         let outputs = list_outputs(&device.device).unwrap_or_default();
-        let source = CapturedSource::open(&device, &config.source)?;
+        let source = CapturedSource::open(&device, &config.source, config.exclude_from_capture)?;
         let capture_size = source.size();
         let out = source.output_rect();
         // Panel scale: physical pixels per 96-dpi logical pixel. Default follows the
@@ -1034,7 +1037,7 @@ impl GlassOverlay {
                     return Ok(step);
                 }
             }
-            match CapturedSource::open(&self.device, &self.source_spec) {
+            match CapturedSource::open(&self.device, &self.source_spec, self.exclude_from_capture) {
                 Ok(new_source) => {
                     let new_size = new_source.size();
                     let out = new_source.output_rect();

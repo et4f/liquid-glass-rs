@@ -34,12 +34,20 @@ Other counters from the same runs:
 
 - Echo filter: 9 echo frames / 9 echo rects skipped in 4 s on a static desktop;
   449 echo rects skipped in 4 s on the busy desktop.
+- Echo verification (added later, measured separately): a 400×300 window under
+  the overlay repainting every 100 ms gives 34 changed / 34 rendered frames in
+  3 s (was 1 / 1) with 32 confirmed echoes; at 16 ms repaint 123 changed /
+  121 rendered in 3 s (~40 fps, present cadence P50 25 ms, capture→present P50
+  1.8 ms / P95 4.3 ms), so verification does not starve a 40–60 fps stream.
 - Texture copies: one `CopySubresourceRegion` per non-ignored dirty/move rect
   (1–4 typical per changed frame), no full-frame copy since the dirty-rect change.
 - Blur ROI for an 860×480 panel: ~1076×696 full-res px → 538×348 half-res px per pass
   (3 passes) instead of 1280×800 for the full screen.
-- CPU pixel readbacks in the frame path: **0** (readbacks exist only behind
-  `--shot` / `--dump-mirror`).
+- CPU pixel readbacks in the frame path: **0** of desktop pixels (readbacks exist
+  only behind `--shot` / `--dump-mirror`). Echo verification adds a single
+  4-byte "any pixel differs" read-back on frames that would otherwise have been
+  skipped as an echo, i.e. once per overlay present on an otherwise quiet
+  desktop; real changes skip it.
 
 ## Per-frame timing (`--stats`, dev profile)
 

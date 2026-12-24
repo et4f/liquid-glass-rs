@@ -30,8 +30,16 @@ capture loop region-aware:
    `PointerPosition - HotSpot` and `GetFramePointerShape`). The cursor is not in
    the duplicated image; the compositor only marks its box dirty as a side
    effect of rebuilding the frame around it.
-3. A frame whose changed rects all fall inside the ignore set → `Frame::Echo`,
-   nothing copied, caller does nothing — the loop is broken.
+3. A frame whose changed rects all fall inside the ignore set is classified.
+   With content verification (`DesktopCapture::set_verify_ignored_changes(true)`,
+   enabled by `GlassOverlay` when `exclude_from_capture` is on) a compute pass
+   compares those pixels of the duplicated surface with the mirror bit for bit.
+   Identical → `Frame::Echo`, nothing copied, caller does nothing — the loop is
+   broken. Different → a real change underneath the overlay; the rects are copied
+   like any other and the frame is `Frame::Changed`.
+   Verification is off by default and stays off with `--no-exclude`: the
+   overlay's own pixels are then in the duplicated surface, so every present
+   would look like a difference and redraw forever.
 4. A frame with real rects → `Frame::Changed`, only the non-ignored rects are
    copied. The overlay demo further checks whether any copied rect intersects
    the glass ROI; if not, it skips blur and redraw.
@@ -44,6 +52,12 @@ capture loop region-aware:
   rects skipped — echo tiles are filtered while real content still flows.
 - `--no-render` (capture loop only) on the same busy desktop: ~116 fps of genuine
   desktop changes, proving the remaining rate is real content, not our loop.
+- Real change under the overlay (a 400×300 window inside the overlay rect
+  repainting red/lime every 100 ms), 3 s: 34 changed frames, 34 rendered,
+  32 echo frames confirmed. Before verification: 1 changed / 1 rendered, the
+  mirror stayed frozen on the first frame. At 16 ms repaint: 123 changed /
+  121 rendered in 3 s (~40 fps, 25 ms cadence), 58 echoes. `--no-exclude`:
+  80 echo frames, 8 rendered, no loop.
 
 ## Consequences
 
@@ -52,11 +66,17 @@ capture loop region-aware:
   exists for cases where being visible matters; with it the overlay's own pixels
   enter the mirror only where real dirt overlaps it, and echo filtering still
   prevents a loop.
-- Known edge case: a real change whose dirty rect lies *entirely* under the
-  overlay is indistinguishable from an echo by rectangles alone and is skipped,
-  leaving the mirror slightly stale in that spot. Changes crossing the overlay
-  boundary (normal window repaints) are copied. A time-window heuristic after
-  `Present` can refine this if it matters in practice.
+- Real changes lying *entirely* under the overlay (typing in a window below it,
+  an IME candidate list, an animation) are indistinguishable from an echo by
+  rectangles alone, and skipping them froze the mirror inside the overlay box
+  (an IME candidate that vanished stayed baked into the glass). With
+  `WDA_EXCLUDEFROMCAPTURE` the duplicated surface holds the real desktop below
+  the overlay, so `set_verify_ignored_changes(true)` compares the ignored rects
+  against the mirror on the GPU (compute shader, bit-exact) and treats them as
+  an echo only when they are identical. Cost: one dispatch per ignored rect plus
+  a 4-byte read-back, only on frames that would otherwise have been an echo.
+  With `--no-exclude` the check is disabled and rectangle-only filtering stays
+  in force. WGC has no echo filter at all and is unaffected.
 - Pointer-only frames (`LastPresentTime == 0`) and `DXGI_ERROR_WAIT_TIMEOUT`
   return `Frame::Idle`; the overlay sleeps on the blocking acquire, so an idle
   desktop costs no CPU.
