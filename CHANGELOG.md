@@ -4,6 +4,32 @@ All notable changes to `liquid-glass-rs` are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- **liquidglass-d3d11**: `Overlay::wait_for_vblank` (waits for the vertical
+  blank of the output that hosts the window, re-resolved by window center on
+  move) and `Overlay::composition_rate` (DWM compositor frame rate from
+  `IDCompositionDevice::GetFrameStatistics`).
+
+### Changed
+
+- Refresh-locked / adaptive pacing now waits on the hosted display's vblank
+  instead of the swap chain frame-latency waitable (the waitable keeps waking on
+  the compositor clock, which is not the display's refresh rate in mixed-refresh
+  multi-monitor setups). Falls back to `wait_for_frame` when no output matches.
+- `Overlay::move_to` uses `SWP_NOREDRAW | SWP_NOSENDCHANGING` so the window move
+  does not repaint on its own before the new frame is presented.
+
+### Fixed
+
+- A dragged overlay no longer jitters: `GlassOverlay::move_panel_to` records the
+  target position and `pump` moves the window right before presenting the frame
+  rendered for that position, so the shown pixels and the window's place on
+  screen change in the same composition (previously the window jumped to the
+  new position while still showing the old frame until the next present).
+
 ## [0.1.0] - 2026-12-24
 
 First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`,

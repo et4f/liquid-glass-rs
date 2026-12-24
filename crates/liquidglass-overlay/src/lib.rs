@@ -938,6 +938,18 @@ pub struct GlassOverlay {
     /// Window top-left (desktop physical px) when pinned by [`GlassOverlay::move_panel_to`];
     /// `None` = centred on the captured output.
     panel_pos: Option<(i32, i32)>,
+    /// Window top-left waiting to be applied together with the frame drawn for it.
+    /// `move_panel_to` only records the target here; `pump` moves the window right
+    /// before presenting the frame rendered for the new position (or at the end of
+    /// the tick when no frame is drawn), so the window position and the pixels
+    /// shown never disagree — moving the window earlier would show the previous
+    /// frame, rendered for the old position, at the new position and make a dragged
+    /// panel visibly shake.
+    pending_move: Option<(i32, i32)>,
+    /// Overlay window rect (captured-output coordinates) that is currently on
+    /// screen; kept alongside `pending_move` so the capture echo filter ignores the
+    /// old position as well while a move is pending.
+    applied_overlay_rect: RECT,
     ignore: Vec<RECT>,
     need_render: bool,
     /// The blur ROI and glass parameters moved (`move_panel_to`) since the last blur;
@@ -1036,6 +1048,7 @@ impl GlassOverlay {
         )?;
         let mut qpf = 0i64;
         let _ = unsafe { QueryPerformanceFrequency(&mut qpf) };
+        let applied_overlay_rect = layout.overlay_rect;
         Ok(Self {
             device,
             overlay,
@@ -1059,6 +1072,8 @@ impl GlassOverlay {
             encodings: encs,
             layout,
             panel_pos: None,
+            pending_move: None,
+            applied_overlay_rect,
             ignore: Vec::with_capacity(2),
             need_render: false,
             need_blur: false,
@@ -1144,12 +1159,23 @@ impl GlassOverlay {
             if let Some(source) = self.source.as_mut() {
                 self.ignore.clear();
                 self.ignore.push(self.layout.overlay_rect);
+                if self.pending_move.is_some() {
+                    // The window has not moved to the new layout yet; ignore the
+                    // position it is still at as well (matters with capture exclusion
+                    // off, where the overlay can appear in its own mirror).
+                    self.ignore.push(self.applied_overlay_rect);
+                }
                 if let Some(p) = source.pointer_rect() {
                     self.ignore.push(p);
                 }
-                // Paced frames wait for the display refresh below, so the backdrop
-                // acquire must not block first.
-                let acquire_timeout = if paced { 0 } else { timeout_ms };
+                // Paced frames wait for the display refresh below, and a pending
+                // move already knows a frame must be drawn, so the backdrop acquire
+                // must not block first.
+                let acquire_timeout = if paced || self.pending_move.is_some() || self.need_render {
+                    0
+                } else {
+                    timeout_ms
+                };
                 match source.acquire(acquire_timeout, &self.ignore) {
                     Ok(Frame::Changed) => {
                         step.changed = true;
@@ -1192,12 +1218,16 @@ impl GlassOverlay {
             // they draw even before the first captured frame.
             if self.frames_changed > 0 || self.solid.is_some() {
                 if paced {
-                    // Refresh-locked pacing: wait for a free swap chain frame slot
-                    // (the frame-latency waitable object, signalled about once per
-                    // display refresh) before any GPU work. The vsync wait stays out
-                    // of the GPU timestamps and out of `draw_ms`.
+                    // Refresh-locked pacing: wait for the vblank of the display the
+                    // window is on (steady one tick per refresh of that display,
+                    // even in mixed-refresh multi-monitor setups where the
+                    // frame-latency waitable wakes unevenly); if no output can be
+                    // matched, fall back to the swap chain's frame-latency waitable.
+                    // The wait stays out of the GPU timestamps and out of `draw_ms`.
                     let t_wait = Instant::now();
-                    self.overlay.wait_for_frame(1000);
+                    if !self.overlay.wait_for_vblank() {
+                        self.overlay.wait_for_frame(1000);
+                    }
                     let ms = t_wait.elapsed().as_secs_f32() * 1000.0;
                     step.wait_ms = Some(ms);
                     if self.stats_enabled {
@@ -1251,6 +1281,14 @@ impl GlassOverlay {
                     self.screenshot = shot;
                 }
                 let t_present = Instant::now();
+                // Apply a pending window move in the same composition as the frame
+                // that was just drawn for the new position: the swap chain content
+                // and the window's place on screen change together, so the glass
+                // never shows the previous frame's backdrop at the new location.
+                if let Some((mx, my)) = self.pending_move.take() {
+                    self.overlay.move_to(mx, my);
+                    self.applied_overlay_rect = self.layout.overlay_rect;
+                }
                 if !self.overlay.present() {
                     return Err(Error::from(E_FAIL));
                 }
@@ -1289,6 +1327,13 @@ impl GlassOverlay {
             } else {
                 std::thread::sleep(Duration::from_millis(4));
             }
+        }
+        // No frame was drawn this tick (render disabled, or the capture has not
+        // delivered a backdrop yet): still follow the requested position so the
+        // overlay never stays behind a move the host already made.
+        if let Some((mx, my)) = self.pending_move.take() {
+            self.overlay.move_to(mx, my);
+            self.applied_overlay_rect = self.layout.overlay_rect;
         }
         Ok(step)
     }
@@ -1358,6 +1403,9 @@ impl GlassOverlay {
                     } else {
                         self.overlay.move_to(self.layout.x, self.layout.y);
                     }
+                    // Recovery positions the window directly; nothing is pending.
+                    self.pending_move = None;
+                    self.applied_overlay_rect = self.layout.overlay_rect;
                     self.source = Some(new_source);
                     // The first frame from the new capture re-blurs and redraws.
                     self.need_render = false;
@@ -1378,8 +1426,16 @@ impl GlassOverlay {
 
     /// Move the overlay window so its top-left corner sits at `(x, y)` in desktop
     /// physical pixels. The panel keeps its size and shadow margin; the blur ROI,
-    /// shader origin and echo-filter rectangle follow the window and the panel is
-    /// redrawn immediately (the next [`pump`](Self::pump) presents it).
+    /// shader origin and echo-filter rectangle follow the window.
+    ///
+    /// The move is applied by the next [`pump`](Self::pump): the frame is rendered
+    /// for the new position first and the window is moved right before that frame
+    /// is presented, so the window position and the shown pixels change together
+    /// (the panel never displays an old frame, rendered for another backdrop, at
+    /// the new position). Several calls before a `pump` coalesce into the last
+    /// position. In refresh-locked / adaptive pacing the call also starts (or
+    /// extends) paced frames, so calling `move_panel_to` then `pump` in a loop
+    /// gives a display-synchronised drag at one frame per refresh.
     ///
     /// Pass the window top-left, not the glass panel corner: the window includes
     /// the shadow margin around the panel (see [`GlassOverlay::info`]). The position
@@ -1404,7 +1460,10 @@ impl GlassOverlay {
             Some((x, y)),
         );
         apply_solid(&mut layout, self.solid);
-        self.overlay.move_to(layout.x, layout.y);
+        // Record the target only: the window is moved in `pump` right before the
+        // frame rendered for the new position is presented, so the pixels on screen
+        // and the window's position always match (see `pending_move`).
+        self.pending_move = Some((layout.x, layout.y));
         self.layout = layout;
         self.panel_pos = Some((x, y));
         // The blur chain is re-run for the new ROI right before the next draw (see
@@ -1496,7 +1555,7 @@ impl GlassOverlay {
                 && layout.win_h == self.layout.win_h;
             self.layout = layout;
             if !same_geometry {
-                self.overlay.move_to(self.layout.x, self.layout.y);
+                self.pending_move = Some((self.layout.x, self.layout.y));
             }
             self.need_blur = true;
             self.need_render = true;

@@ -23,6 +23,7 @@
 //! cross-process pass-through for the compositor content; the separate input
 //! window gives a pixel-accurate interactive panel without touching the visual.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,8 +42,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    IDXGIAdapter, IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, IDXGISwapChain2,
+    IDXGISwapChain3, DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -51,12 +52,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
-    DispatchMessageW, EndDeferWindowPos, PeekMessageW, RegisterClassExW,
+    DispatchMessageW, EndDeferWindowPos, GetWindowRect, PeekMessageW, RegisterClassExW,
     SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
-    PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_QUIT, WM_SETTINGCHANGE, WM_THEMECHANGED,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    PM_REMOVE, SWP_NOACTIVATE, SWP_NOREDRAW, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_QUIT, WM_SETTINGCHANGE,
+    WM_THEMECHANGED, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
@@ -234,6 +235,11 @@ pub struct Overlay {
     /// Frame-latency waitable object of the swap chain (signalled when a frame slot
     /// is free); `None` if the swap chain does not expose one.
     frame_wait: Option<HANDLE>,
+    /// Adapter of the device, used to find the output under the window for
+    /// [`Overlay::wait_for_vblank`].
+    adapter: Option<IDXGIAdapter>,
+    /// Cached `(output, desktop rect)` under the window centre.
+    output: RefCell<Option<(IDXGIOutput, RECT)>>,
 }
 
 impl Drop for Overlay {
@@ -463,6 +469,8 @@ impl Overlay {
             },
             hdr: config.hdr,
             frame_wait,
+            adapter: Some(adapter),
+            output: RefCell::new(None),
         })
     }
 
@@ -478,6 +486,16 @@ impl Overlay {
         } else {
             DXGI_FORMAT_B8G8R8A8_UNORM
         }
+    }
+
+    /// Current DWM composition frame rate reported by DirectComposition as
+    /// `(numerator, denominator)` (for example `(60, 1)`), or `None` if the query
+    /// fails. In a mixed-refresh multi-monitor setup this is the rate DWM composes
+    /// at, which can differ from the refresh rate of the output hosting the window.
+    pub fn composition_rate(&self) -> Option<(u32, u32)> {
+        let stats = unsafe { self._dcomp.GetFrameStatistics() }.ok()?;
+        let r = stats.currentCompositionRate;
+        Some((r.Numerator, r.Denominator))
     }
 
     /// Handle of the visual overlay window (the one hosting the swap chain). It is
@@ -498,7 +516,7 @@ impl Overlay {
     /// Moves the visual window and its input window together in one deferred
     /// z-order batch, so DWM sees a single move per call rather than two.
     pub fn move_to(&self, x: i32, y: i32) {
-        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING;
         unsafe {
             if let Ok(mut hdwp) = BeginDeferWindowPos(2) {
                 let mut ok = true;
@@ -606,6 +624,52 @@ impl Overlay {
             Some(handle) => unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 },
             None => true,
         }
+    }
+
+    /// Block until the vertical blank of the output that currently contains the
+    /// centre of the overlay window — normally one display refresh of *that* output
+    /// (about 16.7 ms on a 60 Hz display, 10 ms on 100 Hz). Returns `false` when no
+    /// output could be matched or the wait failed; the caller should then fall
+    /// back to [`Overlay::wait_for_frame`].
+    ///
+    /// The frame-latency waitable alone can wake at an uneven cadence in a
+    /// mixed-refresh multi-monitor setup (e.g. 10/20/20 ms on a 60 Hz output while
+    /// DWM's composition clock runs at 100 Hz/120 Hz). Waiting on the target
+    /// output's vblank gives `pump` a steady sampling rhythm — one tick per display
+    /// refresh of the display the glass is actually on — which is what keeps a
+    /// dragged panel moving evenly. The output is re-located when the window moves
+    /// to another monitor.
+    pub fn wait_for_vblank(&self) -> bool {
+        let mut wr = RECT::default();
+        if unsafe { GetWindowRect(self.hwnd, &mut wr) }.is_err() {
+            return false;
+        }
+        let cx = wr.left + (wr.right - wr.left) / 2;
+        let cy = wr.top + (wr.bottom - wr.top) / 2;
+        {
+            let cached = self.output.borrow();
+            if let Some((output, rect)) = cached.as_ref() {
+                if cx >= rect.left && cx < rect.right && cy >= rect.top && cy < rect.bottom {
+                    return unsafe { output.WaitForVBlank() }.is_ok();
+                }
+            }
+        }
+        let Some(adapter) = self.adapter.as_ref() else {
+            return false;
+        };
+        let mut i = 0;
+        while let Ok(output) = unsafe { adapter.EnumOutputs(i) } {
+            i += 1;
+            if let Ok(desc) = unsafe { output.GetDesc() } {
+                let rect = desc.DesktopCoordinates;
+                if cx >= rect.left && cx < rect.right && cy >= rect.top && cy < rect.bottom {
+                    let ok = unsafe { output.WaitForVBlank() }.is_ok();
+                    *self.output.borrow_mut() = Some((output, rect));
+                    return ok;
+                }
+            }
+        }
+        false
     }
 
     /// Present the rendered frame, synced to the compositor. Returns false if DXGI asked to recreate.
