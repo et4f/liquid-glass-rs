@@ -21,6 +21,7 @@ frost and rim light, for both in-app controls and desktop overlays.
 
 Design docs: [architecture](docs/architecture.md) · [optical model](docs/optical-model.md) ·
 [rendering backends](docs/rendering-backends.md) · [performance](docs/performance.md) ·
+[usage scenarios & theme/UI test tooling](docs/scenarios.md) ·
 [roadmap](docs/roadmap.md) · [API review](docs/api-review.md) · [dependency audit](docs/dependency-audit.md) ·
 [reference repos](docs/repo-survey.md) · [ADRs](docs/decisions/).
 
