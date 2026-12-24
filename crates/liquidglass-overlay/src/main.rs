@@ -7,13 +7,14 @@
 //! Usage: `liquidglass-overlay [--seconds N] [--output INDEX] [--list-outputs] [--scale F]
 //!         [--wgc | --wgc-window TITLE] [--hdr-output auto|off|force] [--no-exclude]
 //!         [--click-through] [--shot PATH] [--dump-mirror PATH] [--trace N]
-//!         [--no-render] [--simulate-lost-after SECONDS] [--stats]`
+//!         [--no-render] [--simulate-lost-after SECONDS] [--stats]
+//!         [--pacing on-demand|adaptive|refresh] [--pacing-idle MS]`
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use liquidglass_core::Material;
 use liquidglass_d3d11::Device;
-use liquidglass_overlay::{Config, GlassOverlay, HdrOutput, Source};
+use liquidglass_overlay::{Config, GlassOverlay, HdrOutput, Pacing, Source};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
@@ -115,6 +116,20 @@ fn run() -> windows::core::Result<()> {
             std::process::exit(2);
         }
     };
+    let pacing = match arg_value(&args, "--pacing").as_deref() {
+        Some("on-demand") | None => Pacing::OnDemand,
+        Some("adaptive") => Pacing::Adaptive,
+        Some("refresh") | Some("locked") => Pacing::RefreshLocked,
+        Some(other) => {
+            eprintln!(
+                "unknown --pacing value \"{other}\" (expected on-demand, adaptive or refresh)"
+            );
+            std::process::exit(2);
+        }
+    };
+    let pacing_idle_ms: u64 = arg_value(&args, "--pacing-idle")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(500);
     let source = if let Some(title) = arg_value(&args, "--wgc-window") {
         Source::wgc_window(title)
     } else if args.iter().any(|a| a == "--wgc") {
@@ -138,6 +153,8 @@ fn run() -> windows::core::Result<()> {
         exclude_from_capture: exclude,
         click_through,
         hdr_output,
+        pacing,
+        pacing_idle: Duration::from_millis(pacing_idle_ms),
         ..Default::default()
     };
     let mut app = match GlassOverlay::with_config(config) {
@@ -194,6 +211,10 @@ fn run() -> windows::core::Result<()> {
         info.backdrop_hdr,
         exclude,
         if info.hdr_output { "scRGB FP16" } else { "sRGB 8-bit" }
+    );
+    eprintln!(
+        "pacing: {pacing:?} (idle {pacing_idle_ms} ms), frame-latency waitable: {}",
+        app.overlay().is_frame_paced()
     );
 
     let started = Instant::now();

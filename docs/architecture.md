@@ -104,9 +104,10 @@ app scene texture (BGRA8, RENDER_TARGET | SHADER_RESOURCE)
 
 ## Planned layers
 
-- `liquidglass-overlay`: multi-output placement (one `GlassOverlay` per output) and
-  paced present at a fixed refresh; fine-grained per-control scissor when merged
-  ROIs are large and controls are few. `GlassControl::with_encodings` selects the
+- `liquidglass-overlay`: multi-output placement (one `GlassOverlay` per output) is
+  verified with one process per output; refresh-locked present is implemented
+  (`Pacing`, frame-latency waitable object, see ADR 0005). Fine-grained
+  per-control scissor when merged ROIs are large and controls are few. `GlassControl::with_encodings` selects the
   scene and output encodings (`OutputEncoding::Scrgb` writes linear scRGB into an
   FP16 target); the app owns that target, so no swap chain is created here.
 - `glass-wgpu`: generic backend, added only after measuring real interop cost.

@@ -18,7 +18,10 @@
 //! * [`Source::wgc_window`] / [`Source::wgc_hwnd`] — Windows Graphics Capture of one window.
 //!
 //! [`GlassOverlay::with_config`] exposes the material, panel geometry, scale, capture
-//! exclusion, click-through and HDR output policy. The per-frame work is also
+//! exclusion, click-through, HDR output policy and frame pacing ([`Pacing`]:
+//! on-demand by default; refresh-locked — one frame per display refresh through the
+//! swap chain's frame-latency waitable object — while the panel moves or the host
+//! animates it). The per-frame work is also
 //! available step by step through [`GlassOverlay::pump`] (for a host-owned message
 //! loop), with opt-in timing statistics ([`GlassOverlay::enable_stats`]) and
 //! diagnostic screenshots ([`GlassOverlay::request_screenshot`]).
@@ -179,6 +182,92 @@ pub enum HdrOutput {
     Force,
 }
 
+/// How frames are paced relative to the display refresh.
+///
+/// The default is [`Pacing::OnDemand`]: nothing is drawn while the desktop behind
+/// the glass is still, which keeps CPU/GPU occupancy near zero. When the glass
+/// itself is in motion (or the host animates material parameters) the glass should
+/// keep a steady, display-synchronised rhythm instead — that is refresh-locked
+/// pacing: `pump` waits for the swap chain's frame-latency waitable object before
+/// rendering and presents one frame per display refresh (`Present(1)` with maximum
+/// frame latency 1), independent of backdrop changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pacing {
+    /// Draw only when the backdrop changed inside the glass, when the panel moved
+    /// ([`GlassOverlay::move_panel_to`]), or when a frame is requested. Frames are
+    /// still presented with vsync (`Present(1)`), but the rhythm follows the
+    /// desktop, not the display. Lowest occupancy.
+    #[default]
+    OnDemand,
+    /// Start refresh-locked and stay there until [`GlassOverlay::set_paced`]`(false)`
+    /// (or a capture-loss recovery; the pacing state is kept across recovery).
+    RefreshLocked,
+    /// Refresh-locked while the panel is being moved (`move_panel_to`) or while
+    /// [`GlassOverlay::keep_paced`] is active, falling back to [`Pacing::OnDemand`]
+    /// after [`Config::pacing_idle`] without activity. An explicit
+    /// [`GlassOverlay::set_paced`]`(true)` holds refresh-locked pacing until turned off.
+    Adaptive,
+}
+
+/// Pacing state machine, independent of any GPU resource so it can be unit tested.
+#[derive(Clone, Copy, Debug)]
+struct PacingState {
+    mode: Pacing,
+    idle: Duration,
+    active: bool,
+    /// `None` = active indefinitely (or inactive); `Some(t)` = fall back at `t`.
+    until: Option<Instant>,
+}
+
+impl PacingState {
+    fn new(mode: Pacing, idle: Duration) -> Self {
+        Self {
+            mode,
+            idle,
+            active: mode == Pacing::RefreshLocked,
+            until: None,
+        }
+    }
+
+    /// Fall back to on-demand once the idle window has elapsed.
+    fn expire(&mut self, now: Instant) {
+        if self.active {
+            if let Some(t) = self.until {
+                if now >= t {
+                    self.active = false;
+                    self.until = None;
+                }
+            }
+        }
+    }
+
+    /// The panel moved: in adaptive mode keep (or start) refresh-locked pacing for
+    /// one idle window from now. An explicit indefinite `set_paced(true)` is left
+    /// alone, and the other modes do not react to movement.
+    fn on_move(&mut self, now: Instant) {
+        if self.mode == Pacing::Adaptive && (self.until.is_some() || !self.active) {
+            self.active = true;
+            self.until = Some(now + self.idle);
+        }
+    }
+
+    /// Explicit request to keep refresh-locked pacing for at least `duration`.
+    fn keep(&mut self, now: Instant, duration: Duration) {
+        self.active = true;
+        self.until = Some(now + duration);
+    }
+
+    /// Explicit on/off; overrides any idle deadline.
+    fn set(&mut self, active: bool) {
+        self.active = active;
+        self.until = None;
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+}
+
 /// Configuration of a [`GlassOverlay`]. [`Config::new`] sets sensible defaults; use
 /// struct update syntax to change fields.
 #[derive(Clone, Debug)]
@@ -200,6 +289,11 @@ pub struct Config {
     pub click_through: bool,
     /// HDR composition policy. Default: [`HdrOutput::Auto`].
     pub hdr_output: HdrOutput,
+    /// Frame pacing relative to the display refresh. Default: [`Pacing::OnDemand`].
+    pub pacing: Pacing,
+    /// Idle window of [`Pacing::Adaptive`]: refresh-locked pacing falls back to
+    /// on-demand this long after the last `move_panel_to` / `keep_paced`. Default: 500 ms.
+    pub pacing_idle: Duration,
 }
 
 impl Default for Config {
@@ -212,6 +306,8 @@ impl Default for Config {
             exclude_from_capture: true,
             click_through: false,
             hdr_output: HdrOutput::Auto,
+            pacing: Pacing::OnDemand,
+            pacing_idle: Duration::from_millis(500),
         }
     }
 }
@@ -283,7 +379,11 @@ pub struct Step {
     /// True when this tick received a changed backdrop frame (even if the change
     /// did not touch the glass, so nothing was rendered).
     pub changed: bool,
-    /// CPU time from `acquire` returning a changed frame to the end of the draw (ms).
+    /// Time waited for a free swap chain frame slot before rendering (ms): only set
+    /// on refresh-locked paced frames, `None` otherwise.
+    pub wait_ms: Option<f32>,
+    /// CPU time from the start of the render phase (after `acquire`, and after the
+    /// frame-slot wait in paced mode) to the end of the draw (ms).
     pub draw_ms: Option<f32>,
     /// Duration of the `Present` call (ms).
     pub present_ms: Option<f32>,
@@ -296,6 +396,7 @@ impl Step {
         Self {
             kind,
             changed: false,
+            wait_ms: None,
             draw_ms: None,
             present_ms: None,
             capture_latency_ms: None,
@@ -307,7 +408,12 @@ impl Step {
 /// ([`GlassOverlay::enable_stats`]); see [`Stats::report`].
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    /// CPU time from acquire returning a changed frame to the end of the draw (ms), per rendered frame.
+    /// Time waited for a free swap chain frame slot before rendering (ms), per
+    /// refresh-locked paced frame. This is the vsync wait: rendering and the GPU
+    /// timestamps only start after it.
+    pub wait_ms: Vec<f32>,
+    /// CPU time from the start of the render phase (after `acquire`, and after the
+    /// frame-slot wait in paced mode) to the end of the draw (ms), per rendered frame.
     pub draw_ms: Vec<f32>,
     /// Duration of the `Present` call (ms), per rendered frame.
     pub present_ms: Vec<f32>,
@@ -335,6 +441,7 @@ pub fn percentiles(samples: &[f32]) -> (f32, f32, f32) {
 impl Stats {
     /// Drop all recorded samples (counters are kept).
     pub fn clear(&mut self) {
+        self.wait_ms.clear();
         self.draw_ms.clear();
         self.present_ms.clear();
         self.capture_latency_ms.clear();
@@ -346,11 +453,18 @@ impl Stats {
     /// Human-readable percentile report, one line per group (empty when no samples).
     pub fn report(&self) -> String {
         let mut out = String::new();
+        if !self.wait_ms.is_empty() {
+            let (w50, w95, w99) = percentiles(&self.wait_ms);
+            out.push_str(&format!(
+                "swapchain frame-slot wait, paced frames (ms): p50 {w50:.2} p95 {w95:.2} p99 {w99:.2} (n={})\n",
+                self.wait_ms.len()
+            ));
+        }
         if !self.draw_ms.is_empty() || !self.present_ms.is_empty() {
             let (d50, d95, d99) = percentiles(&self.draw_ms);
             let (p50, p95, p99) = percentiles(&self.present_ms);
             out.push_str(&format!(
-                "cpu per rendered frame (ms): after-acquire->draw end p50 {d50:.2} p95 {d95:.2} p99 {d99:.2}; Present call p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} (n={})\n",
+                "cpu per rendered frame (ms): render start->draw end p50 {d50:.2} p95 {d95:.2} p99 {d99:.2}; Present call p50 {p50:.2} p95 {p95:.2} p99 {p99:.2} (n={})\n",
                 self.draw_ms.len()
             ));
         }
@@ -753,6 +867,8 @@ pub struct GlassOverlay {
     hdr_out: bool,
     exclude_from_capture: bool,
     click_through: bool,
+    /// Refresh pacing state (mode from [`Config::pacing`], current activity, deadline).
+    pacing: PacingState,
     capture_size: (u32, u32),
     /// (backdrop encoding, output encoding) the renderer and overlay were built for.
     encodings: (BackdropEncoding, OutputEncoding),
@@ -863,6 +979,7 @@ impl GlassOverlay {
             hdr_out,
             exclude_from_capture: config.exclude_from_capture,
             click_through: config.click_through,
+            pacing: PacingState::new(config.pacing, config.pacing_idle),
             capture_size,
             encodings: encs,
             layout,
@@ -923,13 +1040,25 @@ impl GlassOverlay {
     /// Advance the overlay by one step: pump window messages, acquire a backdrop
     /// frame, blur/redraw/present if needed, and recover the capture if it was lost.
     ///
-    /// Blocks at most about `timeout_ms` waiting for a backdrop change when idle.
+    /// In the default on-demand pacing this blocks at most about `timeout_ms`
+    /// waiting for a backdrop change. In refresh-locked pacing (see [`Pacing`],
+    /// [`GlassOverlay::set_paced`], [`GlassOverlay::keep_paced`]) the backdrop
+    /// acquire is non-blocking, `pump` waits for a free swap chain frame slot
+    /// (normally one display refresh) and presents a frame, so calling it in a loop
+    /// yields a vsync-aligned frame rhythm independent of desktop changes; the
+    /// wait is reported in [`Step::wait_ms`].
+    ///
     /// Use this when the host owns the message loop or needs per-frame control;
     /// [`GlassOverlay::run`] and [`GlassOverlay::run_for`] are loops around it.
     pub fn pump(&mut self, timeout_ms: u32) -> windows::core::Result<Step> {
         if !pump_messages() {
             return Ok(Step::new(StepKind::Quit));
         }
+        // Adaptive pacing: fall back to on-demand after the idle window.
+        self.pacing.expire(Instant::now());
+        let paced = self.pacing.is_active();
+        // Reset the per-frame capture timestamp; only a frame acquired below sets it.
+        self.frame_qpc = 0;
         let mut step = Step::new(StepKind::Idle);
         let mut lost = std::mem::take(&mut self.force_lost);
         if !lost {
@@ -939,7 +1068,10 @@ impl GlassOverlay {
                 if let Some(p) = source.pointer_rect() {
                     self.ignore.push(p);
                 }
-                match source.acquire(timeout_ms, &self.ignore) {
+                // Paced frames wait for the display refresh below, so the backdrop
+                // acquire must not block first.
+                let acquire_timeout = if paced { 0 } else { timeout_ms };
+                match source.acquire(acquire_timeout, &self.ignore) {
                     Ok(Frame::Changed) => {
                         step.changed = true;
                         self.frames_changed += 1;
@@ -947,7 +1079,8 @@ impl GlassOverlay {
                         self.frame_qpc = source.last_present_time();
                         // Only re-blur and redraw when a real change touches the glass backdrop.
                         // Changes elsewhere were still copied into the mirror, so the next
-                        // relevant frame already sees them.
+                        // relevant frame already sees them. The blur itself runs in the render
+                        // phase below, so it is submitted together with the glass pass.
                         let roi = self.layout.roi_i;
                         let touches = source.last_copied().iter().any(|r| {
                             r.left < roi[2]
@@ -956,20 +1089,7 @@ impl GlassOverlay {
                                 && r.bottom > roi[1]
                         });
                         if touches {
-                            if let Some(t) = self.gpu.as_mut() {
-                                t.begin(&self.device.context);
-                                t.mark(&self.device.context); // t0: start of the blur chain
-                            }
-                            self.renderer.update_blur_roi(
-                                &self.device.context,
-                                source.srv(),
-                                self.layout.blur,
-                                self.layout.roi,
-                            );
-                            if let Some(t) = self.gpu.as_mut() {
-                                t.mark(&self.device.context); // t1: end of blur
-                            }
-                            self.need_blur = false;
+                            self.need_blur = true;
                             self.need_render = true;
                         }
                     }
@@ -987,33 +1107,48 @@ impl GlassOverlay {
             return self.recover(step);
         }
 
-        if (self.need_render || !self.first_present_done) && self.render_enabled {
+        if (self.need_render || paced || !self.first_present_done) && self.render_enabled {
             // Only redraw when we have a backdrop; an initial empty frame stays transparent.
             if self.frames_changed > 0 {
+                if paced {
+                    // Refresh-locked pacing: wait for a free swap chain frame slot
+                    // (the frame-latency waitable object, signalled about once per
+                    // display refresh) before any GPU work. The vsync wait stays out
+                    // of the GPU timestamps and out of `draw_ms`.
+                    let t_wait = Instant::now();
+                    self.overlay.wait_for_frame(1000);
+                    let ms = t_wait.elapsed().as_secs_f32() * 1000.0;
+                    step.wait_ms = Some(ms);
+                    if self.stats_enabled {
+                        self.stats.wait_ms.push(ms);
+                    }
+                }
+                // Render-phase timing starts after the frame-slot wait (and after
+                // acquire for a moved panel / paced frame with a still backdrop).
+                if paced || !step.changed {
+                    self.t_after_acquire = Instant::now();
+                }
+                let (sw, sh) = self.overlay.size();
+                // The blur chain (re)runs only when the backdrop changed inside the
+                // glass or the panel moved; a paced frame over a still backdrop reuses
+                // the cached blur result and only re-runs the glass pass.
+                if let Some(t) = self.gpu.as_mut() {
+                    t.begin(&self.device.context);
+                    t.mark(&self.device.context); // t0: start of the blur chain
+                }
                 if self.need_blur {
-                    // A moved panel (`move_panel_to`): re-blur at the new ROI now, so blur
-                    // and glass are submitted together and timed like any other frame.
                     if let Some(source) = self.source.as_ref() {
-                        self.t_after_acquire = Instant::now();
-                        // No captured frame triggered this draw, so there is no capture
-                        // timestamp to measure end-to-end latency from.
-                        self.frame_qpc = 0;
-                        if let Some(t) = self.gpu.as_mut() {
-                            t.begin(&self.device.context);
-                            t.mark(&self.device.context); // t0: start of the blur chain
-                        }
                         let srv = source.srv().clone();
                         let blur = self.layout.blur;
                         let roi = self.layout.roi;
                         self.renderer
                             .update_blur_roi(&self.device.context, &srv, blur, roi);
-                        if let Some(t) = self.gpu.as_mut() {
-                            t.mark(&self.device.context); // t1: end of blur
-                        }
                     }
                     self.need_blur = false;
                 }
-                let (sw, sh) = self.overlay.size();
+                if let Some(t) = self.gpu.as_mut() {
+                    t.mark(&self.device.context); // t1: end of blur
+                }
                 let rtv = self.overlay.rtv()?;
                 self.renderer
                     .draw_glass(&self.device.context, rtv, sw, sh, &self.layout.params);
@@ -1073,7 +1208,6 @@ impl GlassOverlay {
         }
         Ok(step)
     }
-
     /// Recreate the capture after it was lost. Retries until the run deadline
     /// (if [`GlassOverlay::run_for`] is active) or `WM_QUIT`, pumping window
     /// messages in between so the overlay can still be closed.
@@ -1186,9 +1320,38 @@ impl GlassOverlay {
         self.panel_pos = Some((x, y));
         // The blur chain is re-run for the new ROI right before the next draw (see
         // `pump`), so it lands in the same GPU submission burst as the glass pass.
+        // In adaptive pacing a move is interaction: keep refresh-locked frames for
+        // one idle window from now (an explicit `set_paced(true)` stays indefinite).
+        self.pacing.on_move(Instant::now());
         self.need_blur = true;
         self.need_render = true;
         Ok(())
+    }
+
+    /// Turn refresh-locked pacing on or off explicitly, overriding the idle fallback
+    /// of [`Pacing::Adaptive`] (see [`Pacing`]). With `true`, every
+    /// [`pump`](Self::pump) waits for a free swap chain frame slot and presents one
+    /// frame — one frame per display refresh, independent of backdrop changes —
+    /// until `set_paced(false)`. With `false`, frames are presented only on backdrop
+    /// changes, panel moves or [`keep_paced`](Self::keep_paced) again.
+    pub fn set_paced(&mut self, paced: bool) {
+        self.pacing.set(paced);
+    }
+
+    /// Keep refresh-locked pacing active for at least `duration` from now: while it
+    /// runs, [`pump`](Self::pump) presents one vsync-aligned frame per display
+    /// refresh even if the backdrop is still. Use it while the host animates
+    /// material parameters or the panel; afterwards the configured pacing resumes
+    /// ([`Pacing::OnDemand`] goes idle again, [`Pacing::Adaptive`] falls back after
+    /// its idle window).
+    pub fn keep_paced(&mut self, duration: Duration) {
+        self.pacing.keep(Instant::now(), duration);
+    }
+
+    /// True while refresh-locked pacing is active: frames are presented every
+    /// display refresh (see [`Pacing`]).
+    pub fn is_paced(&self) -> bool {
+        self.pacing.is_active()
     }
 
     /// Enable per-frame timing statistics (CPU draw/present, capture latency,
@@ -1468,6 +1631,7 @@ mod tests {
         assert_eq!(percentiles(&[]), (0.0, 0.0, 0.0));
 
         let stats = Stats {
+            wait_ms: vec![8.0, 9.0],
             draw_ms: vec![0.1, 0.2],
             present_ms: vec![0.05, 0.15],
             capture_latency_ms: vec![1.0, 2.0],
@@ -1476,11 +1640,70 @@ mod tests {
             gpu_glass_ms: vec![0.2, 0.5],
         };
         let report = stats.report();
+        assert!(report.contains("frame-slot wait"));
         assert!(report.contains("cpu per rendered frame"));
         assert!(report.contains("capture->present latency"));
         assert!(report.contains("present cadence"));
         assert!(report.contains("gpu per rendered frame"));
         assert!(report.contains("~62.5 fps"));
         assert_eq!(Stats::default().report(), "");
+    }
+
+    #[test]
+    fn pacing_state_on_demand_adaptive_and_manual() {
+        let t0 = Instant::now();
+        let idle = Duration::from_millis(500);
+
+        // On-demand: moves do not start pacing; only an explicit request does.
+        let mut on_demand = PacingState::new(Pacing::OnDemand, idle);
+        assert!(!on_demand.is_active());
+        on_demand.on_move(t0);
+        assert!(!on_demand.is_active());
+
+        // Refresh-locked: active from the start; an explicit off wins and moves do
+        // not revive it.
+        let mut locked = PacingState::new(Pacing::RefreshLocked, idle);
+        assert!(locked.is_active());
+        locked.expire(t0 + Duration::from_secs(5));
+        assert!(locked.is_active());
+        locked.set(false);
+        locked.on_move(t0);
+        assert!(!locked.is_active());
+
+        // Adaptive: a move starts pacing for the idle window, a later move extends it,
+        // and it falls back once the window has passed.
+        let mut adaptive = PacingState::new(Pacing::Adaptive, idle);
+        assert!(!adaptive.is_active());
+        adaptive.on_move(t0);
+        assert!(adaptive.is_active());
+        adaptive.expire(t0 + Duration::from_millis(400));
+        assert!(adaptive.is_active());
+        adaptive.on_move(t0 + Duration::from_millis(300));
+        adaptive.expire(t0 + Duration::from_millis(700));
+        assert!(adaptive.is_active(), "extended by the second move");
+        adaptive.expire(t0 + Duration::from_millis(801));
+        assert!(!adaptive.is_active(), "fell back after the idle window");
+
+        // An explicit indefinite set(true) is not cut short by moves or expiry.
+        adaptive.set(true);
+        adaptive.on_move(t0 + Duration::from_secs(1));
+        adaptive.expire(t0 + Duration::from_secs(10));
+        assert!(adaptive.is_active());
+
+        // keep_paced starts pacing in any mode and expires after its duration.
+        on_demand.keep(t0, Duration::from_millis(100));
+        assert!(on_demand.is_active());
+        on_demand.expire(t0 + Duration::from_millis(99));
+        assert!(on_demand.is_active());
+        on_demand.expire(t0 + Duration::from_millis(100));
+        assert!(!on_demand.is_active());
+    }
+
+    #[test]
+    fn pacing_config_defaults() {
+        let cfg = Config::default();
+        assert_eq!(cfg.pacing, Pacing::OnDemand);
+        assert_eq!(cfg.pacing_idle, Duration::from_millis(500));
+        assert_eq!(Config::new(Source::dxgi()).pacing, Pacing::OnDemand);
     }
 }

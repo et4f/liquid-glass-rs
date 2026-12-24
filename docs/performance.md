@@ -280,16 +280,62 @@ panel); the lower panel stays visible where it is not covered. Glass over
 another app's normal (non-excluded) glass window is not separated: that window
 is part of the captured desktop.
 
-Notes: the GPU timestamp reported by `stats_report` on a moving overlay's
-frames includes the `Present(1)` vsync wait, so blur/glass pass numbers from a
-continuous-motion run are not directly comparable to the single-overlay static
-benchmark above; the present interval (16.6 ms mean, ~60 Hz) is the limiting
-factor. Move-triggered frames have no captured frame timestamp and are excluded
-from the capture→present latency percentile.
+Notes: in `OnDemand` pacing the GPU timestamp on a moving overlay's frames
+includes the `Present(1)` vsync/flip-queue wait, so blur/glass pass numbers from
+such a run are not directly comparable to the single-overlay static benchmark
+above; the present interval (16.6 ms mean, ~60 Hz) is the limiting factor. In
+refresh-locked pacing the wait is explicit (`wait_ms`, see the section below)
+and the GPU timestamps measure the passes. Move-triggered and paced frames have
+no captured frame timestamp and are excluded from the capture→present latency
+percentile.
+
+## Refresh-locked pacing (paced present)
+
+One default `GlassOverlay` on output 0 (DXGI, 2560×1600 at 200 %, panel
+1720×960 px in a 1928×1168 window), release build, Intel Arc iGPU, 60 Hz-class
+output. `frame-waitable true` (`Overlay::is_frame_paced()`); stats from
+`--stats` / the test driver (`Step::wait_ms` = time spent waiting for a free
+swap chain frame slot before rendering).
+
+| Scenario | Rendered | Present gap mean | Frame-slot wait | CPU draw | Present call | GPU blur | GPU glass |
+|---|---|---|---|---|---|---|---|
+| `RefreshLocked`, static desktop, 3.0 s (`liquidglass-overlay --pacing refresh --seconds 3 --stats`) | 180 (59.8 fps) | 16.71 ms | p50 17.32, p95 19.87 ms | p50 0.02 ms | p50 0.03 ms | p50 0.00 ms (cached) | p50 1.11, p95 1.85 ms |
+| `Adaptive`, panel moving 1.5 s (tight `move_panel_to` + `pump` loop) | 91 (60.5 fps) | 16.62 ms | mean 13.38, p50 16.29 ms | mean 0.04 ms | mean 0.04 ms | mean 1.23, p50 1.55 ms | mean 0.58, p50 0.59 ms |
+| `RefreshLocked`, static desktop, 2.0 s (driver) | 122 (61 fps) | 16.64 ms | mean 14.69, p50 17.35 ms | mean 0.03 ms | mean 0.04 ms | 0.00 ms (cached) | mean 1.03, p50 1.11 ms |
+| `OnDemand` + `keep_paced(700 ms)`, static desktop | 43 (paced ~700 ms) | 16.56 ms | mean 14.25, p50 17.19 ms | mean 0.04 ms | mean 0.09 ms | 0.00 ms (cached) | mean 1.27, p50 1.22 ms |
+
+Fallback and idle checks (same driver, `pacing_idle` = 500 ms):
+
+- `Adaptive`, stop moving at t = 0: `is_paced()` true at +20/+239/+439 ms,
+  false at +639 ms; rendered stops at 121 frames (30 paced frames in the 500 ms
+  tail ≈ 60 fps) and stays there for the rest of the 1.6 s hold.
+- `OnDemand`, static desktop, 1.5 s: 1 frame rendered (initial capture), then 0.
+- `OnDemand` + `keep_paced(700 ms)`: 43 frames (paced for ~700 ms), 0 after
+  fallback.
+- WGC monitor (`--source wgc`), `Adaptive`, moving 1.0 s: 61 frames (60.3 fps),
+  wait mean 15.49 ms, GPU blur p50 1.41 ms, glass p50 0.59 ms; falls back at
+  ~500 ms after the last move. After fallback WGC keeps delivering frames (it
+  has no echo/dirty filter), the same as its on-demand behaviour.
+
+Comparison with on-demand motion (same moving loop, `Pacing::OnDemand`): 75
+frames in 1.2 s, `Present` call mean 0.04 ms, but the GPU timestamp reported
+`glass` mean 14.52 ms p50 17.64 ms — that is the flip queue / vsync drain
+waiting ahead of the GPU commands, not shader time. In paced mode the wait is
+explicit (`wait_ms`) and happens before any GPU work, so the GPU timestamps
+measure the passes: 0.59 ms glass + 1.55 ms blur for the same motion.
+
+Cadence caveat: on this machine `DwmFlush` returns every 10 ms (DWM
+composition clock), and the waitable releases in a 20 / 20 / 10 ms pattern on
+the CPU side (mean 16.6 ms ≈ 60 fps). `present_gaps_ms` measures CPU submit
+ticks, so its p50 is ~20 ms and p95 ~20 ms even though the mean is 16.6 ms and
+frames still map to consecutive display refreshes. High-refresh displays
+(120 Hz+) were not available; pacing is refresh-relative, not a fixed 60 Hz.
 
 ## Not yet measured (open items)
 
-- Paced present→present at a fixed refresh rate independent of desktop changes.
+- Refresh-locked pacing on a high-refresh (120 Hz+) display, and the display-side
+  frame interval measured independently of CPU submit ticks (e.g. via
+  `IDXGISwapChain::GetFrameStatistics` or a capture card).
 - Discrete GPU / non-Intel-GPU and real-HDR-display runs of the two-overlay
   scenario (only Intel Arc iGPU with two SDR outputs was measured).
 - GPU timestamp query overhead isolated (one disjoint + three timestamp queries

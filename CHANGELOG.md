@@ -20,7 +20,10 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   half-resolution ROI blur chain, `GlassRenderer` with `BackdropEncoding::Srgb` /
   `Linear` and `OutputEncoding::Srgb` / `Scrgb`, `GpuTimer` (D3D11 timestamp
   queries), DirectComposition overlay window (`OverlayConfig`: capture exclusion,
-  click-through, FP16 scRGB HDR swap chain), and the in-app `GlassControl`
+  click-through, FP16 scRGB HDR swap chain), a frame-latency waitable object on
+  the swap chain (`Overlay::is_frame_paced` / `wait_for_frame`; the chain is
+  created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` so
+  `SetMaximumFrameLatency(1)` applies), and the in-app `GlassControl`
   (single and batch `draw_batch` API) for glass over an application's own scene
   texture.
 - **liquidglass-backdrop**: DXGI Desktop Duplication capture (dirty/move-rect
@@ -34,9 +37,20 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   `list_outputs` with per-output rect/DPI/HDR info.
 - **liquidglass-overlay**: one-call `GlassOverlay` API (`Source::{dxgi, wgc_monitor,
   wgc_window, wgc_hwnd}`, `Config`, `HdrOutput`, `pump`/`run`/`run_for`,
-  `move_panel_to` runtime repositioning, `Stats`, screenshots, automatic
+  `move_panel_to` runtime repositioning, `Pacing::{OnDemand, RefreshLocked,
+  Adaptive}` with `Config::{pacing, pacing_idle}`, `set_paced`/`keep_paced`/
+  `is_paced` for refresh-locked present, `Stats`, screenshots, automatic
   capture-loss recovery) plus the `liquidglass-overlay` CLI
-  demo, `inapp-demo` and `playground` binaries and the `one_liner` example.
+  demo (`--pacing on-demand|adaptive|refresh`, `--pacing-idle MS`),
+  `inapp-demo` and `playground` binaries and the `one_liner` example.
+- **Refresh-locked pacing**: `pump` waits for the swap chain's frame-latency
+  waitable object before rendering and presents one frame per display refresh
+  independent of backdrop changes, so motion keeps a display-synchronised
+  rhythm; `Adaptive` enables it while the panel moves or `keep_paced` is active
+  and falls back to on-demand after `pacing_idle` (default 500 ms). The vsync
+  wait is reported separately in `Step::wait_ms` / `Stats::wait_ms`, so GPU
+  blur/glass timestamps no longer include it; see
+  `docs/decisions/0005-refresh-locked-pacing.md` and `docs/performance.md`.
 - Docs (`README.md`, `docs/`), tests (unit, GPU, HDR, image regression goldens),
   CI (fmt, clippy, test, msrv, docs, release build), dual MIT OR Apache-2.0
   licensing.
@@ -50,6 +64,15 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   the glass. Enabled automatically for `GlassOverlay` when `exclude_from_capture`
   is on; `--no-exclude` keeps the previous rectangle-only behaviour.
 - Echo filter no longer counts verified real changes as skipped rectangles.
+- Composition swap chain maximum frame latency is now actually enforced: the
+  chain is created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+  before `SetMaximumFrameLatency(1)` (without the flag that call failed with
+  `DXGI_ERROR_INVALID_CALL` and no waitable handle existed).
+- Blur is only re-run when the backdrop changed inside the glass or the panel
+  moved; paced frames over a still backdrop reuse the cached blur chain and run
+  only the glass pass.
+- `draw_ms` is measured from the start of the render phase (after the
+  frame-slot wait in paced mode) to the end of the draw.
 - Two overlapping overlays no longer redraw each other: presenting one overlay
   dirties its window rectangle in the other's DXGI duplication stream even though
   no captured pixel changes. `set_verify_all_changes` (enabled by `GlassOverlay`
@@ -67,5 +90,9 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   through `--hdr-output force` only. Multi-monitor and mixed-DPI layout were
   verified on a two-output setup (2560×1600 @ 200 % + 2560×1440 @ 125 %).
 - No DWM hook: only public APIs (D3D11, DirectComposition, DXGI, WGC) are used.
+- Refresh-locked pacing was measured on a 60 Hz-class output only; high-refresh
+  (120 Hz+) displays were not available. On the dev machine DWM composes on a
+  10 ms clock, so CPU-side present ticks show a 20/20/10 ms pattern (mean
+  ~16.6 ms) even though frames map to consecutive display refreshes.
 
 [0.1.0]: https://github.com/et4f/liquid-glass-rs/releases/tag/v0.1.0

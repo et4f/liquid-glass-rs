@@ -100,10 +100,18 @@ Status as of 2026-12-23.
       and `inapp-demo --stats` print CPU, GPU, capture→present latency (DXGI
       `LastPresentTime`, WGC `SystemRelativeTime`→QPC) and present cadence
       (interval between rendered frames) P50/P95/P99; release-build numbers and
-      memory footprint recorded in `performance.md`. Still open: paced
-      present→present at a fixed refresh rate independent of desktop content
-      changes (currently frames are only presented when the backdrop changes or
-      `move_panel_to` moves the panel).
+      memory footprint recorded in `performance.md`.
+- [x] Refresh-locked pacing (paced present): composition swap chain created with
+      `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, maximum frame latency
+      1 and a frame-latency waitable object; `Pacing::{OnDemand, RefreshLocked,
+      Adaptive}` (`Config::{pacing, pacing_idle}`, `set_paced`, `keep_paced`,
+      `is_paced`). In paced mode `pump` waits for a free frame slot before any
+      GPU work and presents one frame per display refresh independent of
+      desktop content; `Adaptive` falls back to on-demand `pacing_idle` (default
+      500 ms) after the last move / `keep_paced`. Blur is cached when the
+      backdrop is still; `wait_ms` reported separately. Measured on the dev
+      machine (60 Hz-class output, DXGI and WGC) in `performance.md`; high-refresh
+      displays still open.
 - [x] In-app control entry point: `GlassControl` (glass over the application's own
       scene texture, premultiplied blend, ROI blur) + `inapp-demo` binary.
 - [x] `GlassControl` batch API: `GlassItem`, `blur_items`, `draw_items`,
@@ -120,7 +128,8 @@ Status as of 2026-12-23.
       a thin CLI demo over it; `one_liner` example; 4 library unit tests. API
       reviewed for 0.1.0 (`docs/api-review.md`); several `GlassOverlay` instances
       (one per output) running concurrently was verified on two outputs; a
-      host-owned vsync/paced present is still open.
+      host-owned paced present is now available (`Pacing`, `set_paced`,
+      `keep_paced`), verified at 60 Hz-class refresh only.
 - [x] Overlapping overlays on one output: two `GlassOverlay` processes whose
       panels overlap by most of their area; content verification of ordinary
       dirty rects (`set_verify_all_changes`) stops them from waking each other

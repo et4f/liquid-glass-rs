@@ -55,12 +55,25 @@ use it behind `--stats` (numbers in `performance.md`).
 - `Overlay` creates a `WS_POPUP | WS_VISIBLE` window with
   `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
 - Swap chain: `CreateSwapChainForComposition`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`,
-  `DXGI_ALPHA_MODE_PREMULTIPLIED`, 2 buffers, `SetMaximumFrameLatency(1)`.
+  `DXGI_ALPHA_MODE_PREMULTIPLIED`, 2 buffers, created with
+  `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` so
+  `SetMaximumFrameLatency(1)` applies (without the flag the call fails with
+  `DXGI_ERROR_INVALID_CALL`) and `GetFrameLatencyWaitableObject` returns a
+  waitable handle (stored by `Overlay`, closed in `Drop`).
   Format is `B8G8R8A8_UNORM` (sRGB output) or, with `OverlayConfig { hdr: true }`,
   `R16G16B16A16_FLOAT` plus `SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)`
   (linear scRGB HDR output; see the HDR output section below).
 - `IDCompositionDevice::CreateTargetForHwnd(hwnd, topmost=true)`, one visual
   bound to the swap chain as content; `Present(1, 0)` syncs to the compositor.
+- Refresh-locked pacing (`Pacing::RefreshLocked` / `Adaptive`, see ADR 0005):
+  `Overlay::wait_for_frame(timeout_ms)` waits on the frame-latency waitable
+  object — signalled when the swap chain has a free frame slot, about once per
+  display refresh — *before* any GPU work, then the frame is drawn and presented
+  with `Present(1, 0)`. The wait is reported as `Step::wait_ms` /
+  `Stats::wait_ms`; GPU timestamps and `draw_ms` start after it, so they measure
+  the passes instead of the vsync wait. `Overlay::is_frame_paced()` reports
+  whether the handle exists. On-demand frames skip the wait and keep the
+  previous `Present(1, 0)` behaviour.
 - Flip-model buffers rotate on every `Present`, so `Overlay::rtv()` re-queries
   `GetBuffer(0)` each frame and caches one RTV per physical buffer (two in
   total). Drawing through a stale RTV would present an outdated or blank frame.
@@ -106,7 +119,10 @@ selects WGC monitor, WGC window by title, or WGC by `HWND`. `pump(timeout_ms)` i
 one step of the loop below and returns a `Step` (kind, changed flag, timings);
 `run` / `run_for` loop around it.
 
-1. `AcquireNextFrame(timeout)` on the duplication object.
+1. `AcquireNextFrame(timeout)` on the duplication object. `timeout` is
+   `timeout_ms` in on-demand pacing, and 0 in refresh-locked pacing (the frame
+   rhythm comes from the swap chain waitable instead; the capture is still
+   polled every refresh).
 2. `LastPresentTime == 0` → pointer-only frame, release and skip.
 3. Read dirty rects (`GetFrameDirtyRects`) and move rects (`GetFrameMoveRects`).
 4. Process move destinations, then dirty rects: clamp to the output, split into
@@ -124,7 +140,10 @@ one step of the loop below and returns a `Step` (kind, changed flag, timings);
    With verification off (`--no-exclude`), ordinary rects are copied and
    held-back rects are simply skipped as before.
    The caller tests whether any copied rect intersects the glass ROI and only
-   then re-blurs and redraws.
+   then marks the blur dirty and redraws. The blur itself runs at the start of
+   the render phase, so blur and glass are submitted together; a paced frame
+   over a still backdrop reuses the cached blur chain and only runs the glass
+   pass.
 6. `DXGI_ERROR_ACCESS_LOST` is reported by `is_access_lost`. `GlassOverlay`
    drops the old capture, retries opening the source every 250 ms (pumping window
    messages) until the run deadline (`run_for`) or the window quits, recreates the
@@ -267,7 +286,9 @@ its box never need a copy.
 | `--wgc` | use the Windows Graphics Capture monitor source instead of Desktop Duplication (requires exclusion; no echo filter) |
 | `--wgc-window TITLE` | use Windows Graphics Capture on the first visible top-level window whose title contains TITLE (own process excluded); implies WGC |
 | `--hdr-output auto\|off\|force` | HDR composition policy: `auto` (default) FP16 scRGB swap chain when the captured output is HDR, `off` always 8-bit sRGB, `force` always FP16 scRGB (for testing on SDR displays) |
-| `--stats` | print per-frame timing percentiles on exit: CPU after-acquire→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
+| `--pacing on-demand\|adaptive\|refresh` | frame pacing (default `on-demand`): `refresh` = one vsync-aligned frame per display refresh through the swap chain waitable, `adaptive` = that while the panel moves, falling back to `on-demand` after `--pacing-idle` |
+| `--pacing-idle MS` | idle window of `--pacing adaptive` in milliseconds (default 500) |
+| `--stats` | print per-frame timing percentiles on exit: swap chain frame-slot wait (paced frames), CPU render start→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
 | `--no-exclude` | do not set `WDA_EXCLUDEFROMCAPTURE` (window visible in screenshots) |
 | `--click-through` | add `WS_EX_TRANSPARENT` so clicks pass to windows below |
 | `--shot PATH` | read the swap chain back buffer to PNG once (alpha over checkerboard); FP16 HDR back buffers are read as scRGB and converted to SDR sRGB for the PNG |

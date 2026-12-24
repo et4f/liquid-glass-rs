@@ -10,7 +10,10 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{Error, Interface, Result, PCWSTR};
-use windows::Win32::Foundation::{E_FAIL, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, E_FAIL, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0,
+    WPARAM,
+};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -21,10 +24,12 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory2, IDXGIOutput, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
-    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_PRESENT, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
     RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
@@ -112,10 +117,16 @@ pub struct Overlay {
     height: u32,
     rect: RECT,
     hdr: bool,
+    /// Frame-latency waitable object of the swap chain (signalled when a frame slot
+    /// is free); `None` if the swap chain does not expose one.
+    frame_wait: Option<HANDLE>,
 }
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        if let Some(handle) = self.frame_wait.take() {
+            let _ = unsafe { CloseHandle(handle) };
+        }
         // DestroyWindow also destroys owned child/popup windows; safe to call here
         // because the overlay lives on the thread that created it.
         let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -228,7 +239,7 @@ impl Overlay {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
             AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-            Flags: 0,
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
         };
         let swapchain =
             unsafe { factory.CreateSwapChainForComposition(device, &desc, None::<&IDXGIOutput>)? };
@@ -241,8 +252,19 @@ impl Overlay {
             }
         }
         // One frame in flight keeps the latency at the minimum the compositor allows.
+        // The frame-latency waitable object is signalled when a frame slot is free (once
+        // per refresh while presenting). Paced loops wait on it before rendering, so
+        // each frame lands on a display refresh and `Present` does not block to wait
+        // for one; GPU timestamps then measure the passes, not the vsync wait.
+        let mut frame_wait = None;
         if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
+            // Both calls require the swap chain to be created with
+            // DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT (see `desc` above).
             let _ = unsafe { sc2.SetMaximumFrameLatency(1) };
+            let handle = unsafe { sc2.GetFrameLatencyWaitableObject() };
+            if !handle.is_invalid() {
+                frame_wait = Some(handle);
+            }
         }
 
         let backbuffer: ID3D11Texture2D = unsafe { swapchain.GetBuffer(0)? };
@@ -276,6 +298,7 @@ impl Overlay {
                 bottom: y + height as i32,
             },
             hdr: config.hdr,
+            frame_wait,
         };
         if config.click_through {
             overlay.set_click_through(true);
@@ -369,6 +392,29 @@ impl Overlay {
     /// Rectangle in desktop pixels.
     pub fn rect(&self) -> RECT {
         self.rect
+    }
+
+    /// True when the swap chain exposes a frame-latency waitable object
+    /// (`IDXGISwapChain2::GetFrameLatencyWaitableObject`), which
+    /// [`Overlay::wait_for_frame`] and refresh-locked pacing rely on. True on
+    /// Windows 8.1+ WDDM flip-model composition swap chains.
+    pub fn is_frame_paced(&self) -> bool {
+        self.frame_wait.is_some()
+    }
+
+    /// Wait until the swap chain can accept the next frame: the frame-latency
+    /// waitable object is signalled when a frame slot is free (with
+    /// [`Overlay::present`] and maximum frame latency 1 this happens about once per
+    /// display refresh). Returns `true` when the slot is free, `false` on timeout.
+    ///
+    /// Without a waitable object it returns `true` immediately, so callers simply
+    /// render as usual. Waiting here instead of inside [`Overlay::present`] keeps the
+    /// vsync wait out of the GPU timestamp measurements.
+    pub fn wait_for_frame(&self, timeout_ms: u32) -> bool {
+        match self.frame_wait {
+            Some(handle) => unsafe { WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0 },
+            None => true,
+        }
     }
 
     /// Present the rendered frame, synced to the compositor. Returns false if DXGI asked to recreate.
