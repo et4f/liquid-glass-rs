@@ -40,10 +40,10 @@ use std::time::{Duration, Instant};
 use liquidglass_backdrop::wgc::WgcCapture;
 use liquidglass_backdrop::{is_access_lost, DesktopCapture, Frame};
 use liquidglass_core::RoundedRect;
-use liquidglass_d3d11::overlay::pump_messages;
+use liquidglass_d3d11::overlay::pump_messages_tracked;
 use liquidglass_d3d11::{
     backdrop_margin, read_texture_rgba8, read_texture_scrgb_f32, BackdropEncoding, Device,
-    GlassParams, GlassRenderer, GpuTimer, OutputEncoding, Overlay, OverlayConfig,
+    GlassParams, GlassRenderer, GpuTimer, HitRegion, OutputEncoding, Overlay, OverlayConfig,
 };
 use windows::core::{Error, BOOL};
 use windows::Win32::Foundation::{E_FAIL, FALSE, HWND, LPARAM, RECT, TRUE};
@@ -59,6 +59,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub use liquidglass_backdrop::{list_outputs, OutputInfo};
 pub use liquidglass_core::Material;
+
+pub mod prefs;
+
+use prefs::SystemPreferences;
 
 /// Where the backdrop behind the glass comes from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -294,6 +298,15 @@ pub struct Config {
     /// Idle window of [`Pacing::Adaptive`]: refresh-locked pacing falls back to
     /// on-demand this long after the last `move_panel_to` / `keep_paced`. Default: 500 ms.
     pub pacing_idle: Duration,
+    /// Follow the Windows accessibility / appearance preferences
+    /// ([`prefs::SystemPreferences`]): when transparency effects are off or high
+    /// contrast is on, draw the panel as an opaque solid fill (high contrast uses
+    /// the system window colour and drops the shadow) instead of live glass; when
+    /// animations are off, [`Pacing::Adaptive`] does not stay refresh-locked after
+    /// a move. Preferences are re-read on `WM_SETTINGCHANGE` / `WM_THEMECHANGED`.
+    /// Set to `false` to always draw live glass (the CLI's
+    /// `--ignore-system-prefs`). Default: true.
+    pub respect_system_preferences: bool,
 }
 
 impl Default for Config {
@@ -308,6 +321,7 @@ impl Default for Config {
             hdr_output: HdrOutput::Auto,
             pacing: Pacing::OnDemand,
             pacing_idle: Duration::from_millis(500),
+            respect_system_preferences: true,
         }
     }
 }
@@ -704,6 +718,9 @@ struct Layout {
     win_h: i32,
     glass_w: i32,
     glass_h: i32,
+    /// Rounded glass panel in window-local pixels; mouse input outside it (shadow
+    /// margin, outside the rounded corners) passes through to the windows below.
+    hit_region: HitRegion,
     blur: f32,
     params: GlassParams,
     overlay_rect: RECT,
@@ -757,6 +774,16 @@ fn compute_layout_at(
         hh: glass_h as f32 / 2.0,
         r: radius,
     };
+    // The panel is centred in the window; the rest is the shadow margin. Hit-testing
+    // uses this rounded rectangle so clicks on the transparent margin / corners go
+    // to whatever window is underneath the glass.
+    let hit_region = HitRegion {
+        x: margin as f32,
+        y: margin as f32,
+        width: glass_w as f32,
+        height: glass_h as f32,
+        radius,
+    };
     let params = GlassParams::new(
         &material,
         [(x - out.left) as f32, (y - out.top) as f32],
@@ -783,12 +810,39 @@ fn compute_layout_at(
         win_h,
         glass_w,
         glass_h,
+        hit_region,
         blur: material.blur,
         params,
         overlay_rect,
         roi: [l, t, r, b],
         roi_i: [l as i32, t as i32, r as i32, b as i32],
     }
+}
+
+/// Apply the system-preference appearance to the user's base material: unchanged
+/// for normal live glass, otherwise a solid-fill fallback colour (linear RGB) and,
+/// under high contrast, no drop shadow.
+fn effective_appearance(
+    base: &Material,
+    prefs: SystemPreferences,
+    respect: bool,
+) -> (Material, Option<[f32; 3]>) {
+    if !respect || !prefs.reduced_transparency() {
+        return (*base, None);
+    }
+    let mut m = *base;
+    if prefs.high_contrast {
+        m.shadow_alpha = 0.0;
+    }
+    (m, Some(prefs.solid_panel_linear()))
+}
+
+/// Write the solid-fill fallback into the layout's shader parameters.
+fn apply_solid(layout: &mut Layout, solid: Option<[f32; 3]>) {
+    layout.params.p7 = match solid {
+        Some(c) => [c[0], c[1], c[2], 1.0],
+        None => [0.0; 4],
+    };
 }
 
 /// Set per-monitor DPI awareness v2 for the process (best effort; a no-op error if
@@ -859,7 +913,15 @@ pub struct GlassOverlay {
     /// `None` only while the capture is being recovered.
     source: Option<CapturedSource>,
     source_spec: Source,
+    /// Material as requested by the user (before system-preference fallback).
+    base_material: Material,
+    /// Material currently in effect (possibly with shadow removed for high contrast).
     material: Material,
+    /// Solid fill colour (linear RGB) when reduced transparency is in effect.
+    solid: Option<[f32; 3]>,
+    /// Last queried system preferences.
+    prefs: SystemPreferences,
+    respect_system_preferences: bool,
     panel: PanelSpec,
     scale: f32,
     output_dpi: u32,
@@ -943,14 +1005,22 @@ impl GlassOverlay {
             encs.0,
             encs.1,
         )?;
-        let layout = compute_layout(
-            &config.material,
+        let prefs = if config.respect_system_preferences {
+            SystemPreferences::query()
+        } else {
+            SystemPreferences::default()
+        };
+        let (material, solid) =
+            effective_appearance(&config.material, prefs, config.respect_system_preferences);
+        let mut layout = compute_layout(
+            &material,
             &config.panel,
             scale,
             out,
             capture_size.0,
             capture_size.1,
         );
+        apply_solid(&mut layout, solid);
         let overlay = Overlay::new_with(
             &device.device,
             layout.x,
@@ -961,6 +1031,7 @@ impl GlassOverlay {
                 exclude_from_capture: config.exclude_from_capture,
                 hdr: hdr_out,
                 click_through: config.click_through,
+                hit_region: Some(layout.hit_region),
             },
         )?;
         let mut qpf = 0i64;
@@ -971,7 +1042,11 @@ impl GlassOverlay {
             renderer,
             source: Some(source),
             source_spec: config.source,
-            material: config.material,
+            base_material: config.material,
+            material,
+            solid,
+            prefs,
+            respect_system_preferences: config.respect_system_preferences,
             panel: config.panel,
             scale,
             output_dpi,
@@ -1051,8 +1126,12 @@ impl GlassOverlay {
     /// Use this when the host owns the message loop or needs per-frame control;
     /// [`GlassOverlay::run`] and [`GlassOverlay::run_for`] are loops around it.
     pub fn pump(&mut self, timeout_ms: u32) -> windows::core::Result<Step> {
-        if !pump_messages() {
+        let (alive, settings_changed) = pump_messages_tracked();
+        if !alive {
             return Ok(Step::new(StepKind::Quit));
+        }
+        if settings_changed {
+            self.refresh_system_preferences();
         }
         // Adaptive pacing: fall back to on-demand after the idle window.
         self.pacing.expire(Instant::now());
@@ -1088,7 +1167,7 @@ impl GlassOverlay {
                                 && r.top < roi[3]
                                 && r.bottom > roi[1]
                         });
-                        if touches {
+                        if touches && self.solid.is_none() {
                             self.need_blur = true;
                             self.need_render = true;
                         }
@@ -1108,8 +1187,10 @@ impl GlassOverlay {
         }
 
         if (self.need_render || paced || !self.first_present_done) && self.render_enabled {
-            // Only redraw when we have a backdrop; an initial empty frame stays transparent.
-            if self.frames_changed > 0 {
+            // Only redraw when we have a backdrop; an initial empty frame stays
+            // transparent. The opaque fallback fills do not sample the backdrop, so
+            // they draw even before the first captured frame.
+            if self.frames_changed > 0 || self.solid.is_some() {
                 if paced {
                     // Refresh-locked pacing: wait for a free swap chain frame slot
                     // (the frame-latency waitable object, signalled about once per
@@ -1137,12 +1218,15 @@ impl GlassOverlay {
                     t.mark(&self.device.context); // t0: start of the blur chain
                 }
                 if self.need_blur {
-                    if let Some(source) = self.source.as_ref() {
-                        let srv = source.srv().clone();
-                        let blur = self.layout.blur;
-                        let roi = self.layout.roi;
-                        self.renderer
-                            .update_blur_roi(&self.device.context, &srv, blur, roi);
+                    // The opaque fallback does not sample the blurred backdrop.
+                    if self.solid.is_none() {
+                        if let Some(source) = self.source.as_ref() {
+                            let srv = source.srv().clone();
+                            let blur = self.layout.blur;
+                            let roi = self.layout.roi;
+                            self.renderer
+                                .update_blur_roi(&self.device.context, &srv, blur, roi);
+                        }
                     }
                     self.need_blur = false;
                 }
@@ -1215,7 +1299,8 @@ impl GlassOverlay {
         // Release the old capture before creating a new one.
         self.source = None;
         loop {
-            if !pump_messages() {
+            let (alive, _settings_changed) = pump_messages_tracked();
+            if !alive {
                 step.kind = StepKind::Quit;
                 return Ok(step);
             }
@@ -1244,7 +1329,7 @@ impl GlassOverlay {
                         self.encodings = encs;
                     }
                     self.hdr_out = hdr_out;
-                    self.layout = compute_layout_at(
+                    let mut layout = compute_layout_at(
                         &self.material,
                         &self.panel,
                         self.scale,
@@ -1253,6 +1338,8 @@ impl GlassOverlay {
                         new_size.1,
                         self.panel_pos,
                     );
+                    apply_solid(&mut layout, self.solid);
+                    self.layout = layout;
                     if self.overlay.is_hdr() != hdr_out {
                         // HDR state changed: rebuild the composition swap chain.
                         self.overlay = Overlay::new_with(
@@ -1265,6 +1352,7 @@ impl GlassOverlay {
                                 exclude_from_capture: self.exclude_from_capture,
                                 hdr: hdr_out,
                                 click_through: self.click_through,
+                                hit_region: Some(self.layout.hit_region),
                             },
                         )?;
                     } else {
@@ -1306,7 +1394,7 @@ impl GlassOverlay {
             return Err(Error::from(E_FAIL));
         };
         let out = source.output_rect();
-        let layout = compute_layout_at(
+        let mut layout = compute_layout_at(
             &self.material,
             &self.panel,
             self.scale,
@@ -1315,6 +1403,7 @@ impl GlassOverlay {
             self.capture_size.1,
             Some((x, y)),
         );
+        apply_solid(&mut layout, self.solid);
         self.overlay.move_to(layout.x, layout.y);
         self.layout = layout;
         self.panel_pos = Some((x, y));
@@ -1322,7 +1411,11 @@ impl GlassOverlay {
         // `pump`), so it lands in the same GPU submission burst as the glass pass.
         // In adaptive pacing a move is interaction: keep refresh-locked frames for
         // one idle window from now (an explicit `set_paced(true)` stays indefinite).
-        self.pacing.on_move(Instant::now());
+        // With reduced motion requested by the system and preferences respected, the
+        // move does not extend refresh-locked pacing.
+        if self.motion_allowed() {
+            self.pacing.on_move(Instant::now());
+        }
         self.need_blur = true;
         self.need_render = true;
         Ok(())
@@ -1352,6 +1445,68 @@ impl GlassOverlay {
     /// display refresh (see [`Pacing`]).
     pub fn is_paced(&self) -> bool {
         self.pacing.is_active()
+    }
+
+    /// The Windows preferences last applied (queried at construction and again
+    /// whenever `WM_SETTINGCHANGE` / `WM_THEMECHANGED` arrives, if
+    /// [`Config::respect_system_preferences`] is true).
+    pub fn system_preferences(&self) -> SystemPreferences {
+        self.prefs
+    }
+
+    /// True while the panel is drawn as an opaque solid fallback because the system
+    /// asked for reduced transparency (transparency effects off or high contrast).
+    /// False when [`Config::respect_system_preferences`] is off.
+    pub fn uses_opaque_fallback(&self) -> bool {
+        self.solid.is_some()
+    }
+
+    /// Re-read the system preferences now and apply any change (solid fallback on or
+    /// off, high-contrast shadow removal) to the running overlay. Called
+    /// automatically on `WM_SETTINGCHANGE` / `WM_THEMECHANGED`; hosts that own the
+    /// message loop without calling [`pump`](Self::pump) can call it directly.
+    pub fn refresh_system_preferences(&mut self) {
+        if !self.respect_system_preferences {
+            return;
+        }
+        let prefs = SystemPreferences::query();
+        if prefs == self.prefs {
+            return;
+        }
+        self.prefs = prefs;
+        let (material, solid) = effective_appearance(&self.base_material, prefs, true);
+        self.material = material;
+        self.solid = solid;
+        if let Some(out) = self.source.as_ref().map(|s| s.output_rect()) {
+            let mut layout = compute_layout_at(
+                &self.material,
+                &self.panel,
+                self.scale,
+                out,
+                self.capture_size.0,
+                self.capture_size.1,
+                self.panel_pos,
+            );
+            apply_solid(&mut layout, self.solid);
+            // Only shadow_alpha can change with preferences, so the window geometry
+            // is the same; keep the windows where they are and just repaint.
+            let same_geometry = layout.x == self.layout.x
+                && layout.y == self.layout.y
+                && layout.win_w == self.layout.win_w
+                && layout.win_h == self.layout.win_h;
+            self.layout = layout;
+            if !same_geometry {
+                self.overlay.move_to(self.layout.x, self.layout.y);
+            }
+            self.need_blur = true;
+            self.need_render = true;
+        }
+    }
+
+    /// Motion is allowed unless reduced motion was requested and preferences are
+    /// respected.
+    fn motion_allowed(&self) -> bool {
+        !(self.respect_system_preferences && self.prefs.reduce_motion())
     }
 
     /// Enable per-frame timing statistics (CPU draw/present, capture latency,
@@ -1592,6 +1747,49 @@ mod tests {
         // Zero alpha must not produce NaN or non-zero colour.
         let (_, _, out) = scrgb_to_sdr_rgba8(1, 1, &[0.0, 0.0, 0.0, 0.0]);
         assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn system_preference_appearance_applies_solid_fallback() {
+        let base = Material::regular();
+        // Normal settings: untouched live glass, no solid fill.
+        let (m, solid) = effective_appearance(&base, SystemPreferences::default(), true);
+        assert_eq!(solid, None);
+        assert_eq!(m.shadow_alpha, base.shadow_alpha);
+
+        // Transparency off: solid fill, shadow kept.
+        let off = SystemPreferences {
+            transparency_enabled: false,
+            ..Default::default()
+        };
+        let (m, solid) = effective_appearance(&base, off, true);
+        assert!(solid.is_some());
+        assert_eq!(m.shadow_alpha, base.shadow_alpha);
+        // Ignoring preferences leaves the live glass untouched.
+        assert_eq!(effective_appearance(&base, off, false).1, None);
+
+        // High contrast: solid fill and no drop shadow.
+        let hc = SystemPreferences {
+            high_contrast: true,
+            ..Default::default()
+        };
+        let (m, solid) = effective_appearance(&base, hc, true);
+        assert!(solid.is_some());
+        assert_eq!(m.shadow_alpha, 0.0);
+
+        // apply_solid writes (or clears) the shader's P7 fallback row.
+        let out = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        let mut layout = compute_layout(&base, &PanelSpec::default(), 1.0, out, 2560, 1600);
+        assert_eq!(layout.params.p7, [0.0; 4]);
+        apply_solid(&mut layout, Some([0.1, 0.2, 0.3]));
+        assert_eq!(layout.params.p7, [0.1, 0.2, 0.3, 1.0]);
+        apply_solid(&mut layout, None);
+        assert_eq!(layout.params.p7, [0.0; 4]);
     }
 
     #[test]

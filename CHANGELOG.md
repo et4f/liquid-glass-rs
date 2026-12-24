@@ -43,6 +43,28 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   capture-loss recovery) plus the `liquidglass-overlay` CLI
   demo (`--pacing on-demand|adaptive|refresh`, `--pacing-idle MS`),
   `inapp-demo` and `playground` binaries and the `one_liner` example.
+- **Input hit-testing without blocking the desktop**: the overlay window is now
+  split into a visual window (layered + transparent, never takes mouse input) and
+  an invisible input window whose `SetWindowRgn` region is the glass panel's
+  rounded rectangle (`OverlayConfig::hit_region` / `HitRegion`, `Overlay::input_hwnd`,
+  `Overlay::set_hit_region`, `Overlay::set_click_through`). Clicks on the shadow
+  margin and outside the rounded corners pass through to the windows below;
+  `Config::click_through` still makes the whole panel click-through. Both windows
+  move together through `DeferWindowPos` (`Overlay::move_to`). Verified with real
+  `SendInput` clicks against a target window and pixel-identical swap-chain output.
+  `liquidglass-d3d11::overlay::pump_messages_tracked` reports
+  `WM_SETTINGCHANGE` / `WM_THEMECHANGED` alongside `WM_QUIT`.
+- **System preference fallback** (`liquidglass_overlay::prefs::SystemPreferences`):
+  reads high contrast (`SPI_GETHIGHCONTRAST`), transparency effects
+  (`Personalize\EnableTransparency`), client-area animations / UI effects and the
+  app theme. `Config::respect_system_preferences` (default on) switches the panel to
+  an opaque solid fill (glass shader `P7`; high contrast uses the system
+  `COLOR_WINDOW` colour and no shadow, transparency off uses the theme surface) and
+  keeps `Pacing::Adaptive` from staying refresh-locked after a move when animations
+  are off. The opaque fallback skips backdrop re-blurs/redraws on desktop changes.
+  Preferences re-apply live on `WM_SETTINGCHANGE` / `WM_THEMECHANGED`;
+  `GlassOverlay::system_preferences`, `uses_opaque_fallback`,
+  `refresh_system_preferences`; CLI `--ignore-system-prefs`.
 - **Refresh-locked pacing**: `pump` waits for the swap chain's frame-latency
   waitable object before rendering and presents one frame per display refresh
   independent of backdrop changes, so motion keeps a display-synchronised

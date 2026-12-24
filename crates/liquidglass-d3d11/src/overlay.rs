@@ -1,9 +1,27 @@
-//! Borderless overlay window backed by a composition swap chain and DirectComposition.
+//! Borderless overlay backed by a composition swap chain and DirectComposition.
 //!
-//! The window uses `WS_EX_NOREDIRECTIONBITMAP`, so DWM does not allocate a
-//! redirection surface for it; the content goes straight from the swap chain to
-//! the compositor. The swap chain uses premultiplied alpha, which is what lets
-//! the rounded corners and drop shadow blend over the desktop.
+//! The overlay is made of two windows that move together:
+//!
+//! * a **visual window** — `WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED |
+//!   WS_EX_TRANSPARENT`, hosting the DirectComposition visual with the swap chain.
+//!   DWM does not allocate a redirection surface for it (the content goes straight
+//!   from the swap chain to the compositor), and the layered + transparent styles
+//!   make the whole window pass mouse input through to whatever is below without
+//!   affecting what is rendered. The swap chain uses premultiplied alpha, which is
+//!   what lets the rounded corners and drop shadow blend over the desktop.
+//! * an **input window** — a second `WS_EX_NOREDIRECTIONBITMAP` window (no content,
+//!   invisible) placed directly above the visual window. Its window region is the
+//!   rounded glass panel, so when `click_through` is false only the panel takes
+//!   mouse input and the transparent shadow margin / corners still pass clicks
+//!   through. When `click_through` is true the input window is hidden and every
+//!   click reaches the windows underneath.
+//!
+//! Why this shape: `WM_NCHITTEST` returning `HTTRANSPARENT` only forwards input
+//! between windows of the same thread (verified: a cross-process click still hits
+//! the overlay), and `SetWindowRgn` on the visual window would clip the drop
+//! shadow (clipping the DComp visual). Layered + transparent gives true
+//! cross-process pass-through for the compositor content; the separate input
+//! window gives a pixel-accurate interactive panel without touching the visual.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -11,8 +29,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use windows::core::{Error, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0,
-    WPARAM,
+    CloseHandle, COLORREF, E_FAIL, HANDLE, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11RenderTargetView, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::{
@@ -28,15 +46,71 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
-    RegisterClassExW, TranslateMessage, MSG, PM_REMOVE, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE,
-    WM_QUIT, WNDCLASSEXW,
+    BeginDeferWindowPos, CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow,
+    DispatchMessageW, EndDeferWindowPos, PeekMessageW, RegisterClassExW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
+    PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
+    WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_QUIT, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 static CLASS_REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Title of the visual window (kept for `FindWindow` compatibility).
+const VISUAL_TITLE: &str = "Liquid Glass";
+/// Title of the invisible input-only window layered above the visual window.
+const INPUT_TITLE: &str = "Liquid Glass Input";
+
+/// A rounded-rectangle input region in window-local physical pixels (the same
+/// coordinate space as the window's client area, which for a `WS_POPUP` window
+/// starts at the window's top-left corner).
+///
+/// Used with [`OverlayConfig::hit_region`] so only the visible glass panel takes
+/// mouse input and the transparent shadow margin / rounded corners outside it let
+/// clicks fall through to the windows below.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HitRegion {
+    /// Left edge of the region, in window-local pixels.
+    pub x: f32,
+    /// Top edge of the region, in window-local pixels.
+    pub y: f32,
+    /// Width of the region, in physical pixels.
+    pub width: f32,
+    /// Height of the region, in physical pixels.
+    pub height: f32,
+    /// Corner radius in physical pixels (clamped to half the smaller side).
+    pub radius: f32,
+}
+
+impl HitRegion {
+    /// True when the window-local point `(x, y)` lies inside the rounded rectangle.
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        if x < self.x || y < self.y || x >= self.x + self.width || y >= self.y + self.height {
+            return false;
+        }
+        let r = self
+            .radius
+            .max(0.0)
+            .min(self.width * 0.5)
+            .min(self.height * 0.5);
+        if r <= 0.0 {
+            return true;
+        }
+        // Distance to the nearest point of the inset rectangle that is the union of
+        // the straight edges; inside the corner squares the nearest point is the
+        // corner arc's centre, so this is the rounded-rect signed distance test.
+        let cx = x.clamp(self.x + r, self.x + self.width - r);
+        let cy = y.clamp(self.y + r, self.y + self.height - r);
+        let dx = x - cx;
+        let dy = y - cy;
+        dx * dx + dy * dy <= r * r
+    }
+}
 
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -84,8 +158,28 @@ fn register_class() -> Result<()> {
     Ok(())
 }
 
+/// Apply `region` (or the whole window when `None`) as the window region of the
+/// input window. Mouse hit-testing outside a window region falls through to the
+/// windows below, cross-process.
+unsafe fn apply_hit_region(hwnd: HWND, region: Option<HitRegion>) {
+    match region {
+        Some(r) => {
+            let left = r.x.floor() as i32;
+            let top = r.y.floor() as i32;
+            let right = (r.x + r.width).ceil() as i32 + 1;
+            let bottom = (r.y + r.height).ceil() as i32 + 1;
+            let diameter = (r.radius.max(0.0) * 2.0).round() as i32;
+            let hrgn = unsafe { CreateRoundRectRgn(left, top, right, bottom, diameter, diameter) };
+            let _ = unsafe { SetWindowRgn(hwnd, Some(hrgn), true) };
+        }
+        None => {
+            let _ = unsafe { SetWindowRgn(hwnd, None, true) };
+        }
+    }
+}
+
 /// Options for [`Overlay::new_with`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct OverlayConfig {
     /// Hide the window from every screen capture (`WDA_EXCLUDEFROMCAPTURE`), so the
     /// glass never appears in its own backdrop. Best effort.
@@ -94,16 +188,36 @@ pub struct OverlayConfig {
     /// (`DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709`) for HDR composition. Pair with
     /// [`crate::OutputEncoding::Scrgb`] on the renderer.
     pub hdr: bool,
-    /// Let mouse input fall through to the windows below.
+    /// Let every mouse event fall through to the windows below (the overlay becomes
+    /// a purely visual layer).
     pub click_through: bool,
+    /// Optional rounded-rectangle panel (window-local physical pixels) that keeps
+    /// mouse input while `click_through` is false. Clicks outside it — the
+    /// transparent shadow margin and the area outside the rounded corners — reach
+    /// the windows below. `None` (default) makes the whole window rectangle
+    /// interactive.
+    pub hit_region: Option<HitRegion>,
 }
 
-/// A borderless, top-most overlay window showing a composition swap chain.
+/// A borderless, top-most overlay showing a composition swap chain.
 ///
-/// Clicks reach the overlay by default (a glass panel is normally a real surface).
-/// Call [`Overlay::set_click_through`] to let them pass to what is underneath.
+/// Input behaviour:
+///
+/// * `click_through = false` (default): clicks inside [`OverlayConfig::hit_region`]
+///   (whole window if `None`) go to the overlay's invisible input window; clicks
+///   outside the rounded panel fall through to the windows underneath.
+/// * `click_through = true`: the input window is hidden and the pick-through
+///   visual window lets every mouse event reach the windows underneath.
+///
+/// [`Overlay::set_click_through`] switches between the two at runtime.
 pub struct Overlay {
+    /// The visual window (`WS_EX_LAYERED | WS_EX_TRANSPARENT`), returned by
+    /// [`Overlay::hwnd`]. It never takes mouse input.
     hwnd: HWND,
+    /// Invisible input window layered directly above `hwnd`, shaped by the hit
+    /// region; hidden while `click_through` is true.
+    hit_hwnd: HWND,
+    click_through: AtomicBool,
     device: ID3D11Device,
     swapchain: IDXGISwapChain1,
     _dcomp: IDCompositionDevice,
@@ -129,7 +243,25 @@ impl Drop for Overlay {
         }
         // DestroyWindow also destroys owned child/popup windows; safe to call here
         // because the overlay lives on the thread that created it.
+        let _ = unsafe { DestroyWindow(self.hit_hwnd) };
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Destroys whichever windows were created if construction fails part-way.
+struct WindowGuard {
+    visual: Option<HWND>,
+    input: Option<HWND>,
+}
+
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.input.take() {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        if let Some(hwnd) = self.visual.take() {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
     }
 }
 
@@ -162,7 +294,7 @@ impl Overlay {
     }
 
     /// Create the overlay with explicit [`OverlayConfig`] (SDR or HDR swap chain,
-    /// capture exclusion, click-through).
+    /// capture exclusion, click-through, hit region).
     ///
     /// With `config.hdr == true` the composition swap chain is
     /// `R16G16B16A16_FLOAT` with color space `RGB_FULL_G10_NONE_P709` (linear
@@ -180,19 +312,19 @@ impl Overlay {
     ) -> Result<Self> {
         register_class()?;
         let class_name = wide("LiquidGlassOverlay");
-        let title = wide("Liquid Glass");
+        let title = wide(VISUAL_TITLE);
+        let input_title = wide(INPUT_TITLE);
         let hmodule: HMODULE = unsafe { GetModuleHandleW(None)? };
-        let ex_style = WINDOW_EX_STYLE(
-            windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP.0
-                | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0
-                | windows::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW.0
-                | windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE.0,
-        );
-        let style = windows::Win32::UI::WindowsAndMessaging::WS_POPUP
-            | windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+        let base_ex =
+            WS_EX_NOREDIRECTIONBITMAP.0 | WS_EX_TOPMOST.0 | WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+        // The visual window is layered + transparent: DWM still composes the
+        // DirectComposition swap chain on top, but every mouse event passes through
+        // it to the windows below (or to our input window above it).
+        let visual_ex = WINDOW_EX_STYLE(base_ex | WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0);
+        let style = WS_POPUP | WS_VISIBLE;
         let hwnd = unsafe {
             CreateWindowExW(
-                ex_style,
+                visual_ex,
                 PCWSTR(class_name.as_ptr()),
                 PCWSTR(title.as_ptr()),
                 style,
@@ -206,7 +338,10 @@ impl Overlay {
                 None::<*const c_void>,
             )?
         };
-
+        let mut guard = WindowGuard {
+            visual: Some(hwnd),
+            input: None,
+        };
         if config.exclude_from_capture {
             // Best effort: older systems without this API simply skip the exclusion.
             let _ = unsafe {
@@ -215,6 +350,34 @@ impl Overlay {
                     WDA_EXCLUDEFROMCAPTURE,
                 )
             };
+        }
+        // A layered window must set its layered attributes before it is shown;
+        // alpha 255 leaves the per-pixel alpha of the composition swap chain intact.
+        unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)? };
+
+        // Input-only window directly above the visual window. It has no content
+        // (no redirection bitmap, no composition visual), so it is invisible; its
+        // window region decides where clicks are taken.
+        let hit_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(base_ex),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(input_title.as_ptr()),
+                style,
+                x,
+                y,
+                width as i32,
+                height as i32,
+                None,
+                None,
+                Some(HINSTANCE(hmodule.0)),
+                None::<*const c_void>,
+            )?
+        };
+        guard.input = Some(hit_hwnd);
+        unsafe { apply_hit_region(hit_hwnd, config.hit_region) };
+        if config.click_through {
+            let _ = unsafe { ShowWindow(hit_hwnd, SW_HIDE) };
         }
 
         let dxgi_device: IDXGIDevice = device.cast()?;
@@ -246,10 +409,7 @@ impl Overlay {
         if config.hdr {
             // scRGB linear (G10): 1.0 = SDR white, >1.0 = HDR highlights, no gamma encoding.
             let sc3: IDXGISwapChain3 = swapchain.cast()?;
-            if let Err(e) = unsafe { sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) } {
-                let _ = unsafe { DestroyWindow(hwnd) };
-                return Err(e);
-            }
+            unsafe { sc3.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)? };
         }
         // One frame in flight keeps the latency at the minimum the compositor allows.
         // The frame-latency waitable object is signalled when a frame slot is free (once
@@ -281,8 +441,12 @@ impl Overlay {
             dcomp.Commit()?;
         }
 
-        let overlay = Self {
+        guard.visual = None;
+        guard.input = None;
+        Ok(Self {
             hwnd,
+            hit_hwnd,
+            click_through: AtomicBool::new(config.click_through),
             device: device.clone(),
             swapchain,
             _dcomp: dcomp,
@@ -299,11 +463,7 @@ impl Overlay {
             },
             hdr: config.hdr,
             frame_wait,
-        };
-        if config.click_through {
-            overlay.set_click_through(true);
-        }
-        Ok(overlay)
+        })
     }
 
     /// True when the composition swap chain is FP16 linear scRGB (HDR).
@@ -320,26 +480,47 @@ impl Overlay {
         }
     }
 
-    /// Handle of the overlay window.
+    /// Handle of the visual overlay window (the one hosting the swap chain). It is
+    /// layered + transparent to mouse input; see [`Overlay::input_hwnd`] for the
+    /// invisible window that takes clicks when `click_through` is false.
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
 
+    /// Handle of the invisible input-only window layered above the visual window.
+    /// It is hidden while `click_through` is true; its window region equals the
+    /// configured hit region (or the whole window when none is set).
+    pub fn input_hwnd(&self) -> HWND {
+        self.hit_hwnd
+    }
+
     /// Move the overlay window to a new position in desktop pixels (keeps size).
+    /// Moves the visual window and its input window together in one deferred
+    /// z-order batch, so DWM sees a single move per call rather than two.
     pub fn move_to(&self, x: i32, y: i32) {
-        let _ = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-                self.hwnd,
-                None,
-                x,
-                y,
-                0,
-                0,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER
-                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
-            )
-        };
+        let flags = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+        unsafe {
+            if let Ok(mut hdwp) = BeginDeferWindowPos(2) {
+                let mut ok = true;
+                for hwnd in [self.hwnd, self.hit_hwnd] {
+                    match DeferWindowPos(hdwp, hwnd, None, x, y, 0, 0, flags) {
+                        Ok(next) => hdwp = next,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // Ends the batch: commits both moves (or frees the batch if one failed).
+                let _ = EndDeferWindowPos(hdwp);
+                if ok {
+                    return;
+                }
+            }
+            for hwnd in [self.hwnd, self.hit_hwnd] {
+                let _ = SetWindowPos(hwnd, None, x, y, 0, 0, flags);
+            }
+        }
     }
 
     /// Render target view of the *current* back buffer.
@@ -363,20 +544,30 @@ impl Overlay {
         Ok(&self.rtvs[i].1)
     }
 
-    /// Let mouse input fall through to the windows below instead of hitting the overlay.
+    /// Let every mouse event fall through to the windows below (`true`), turning
+    /// the overlay into a purely visual layer, or make the input window (its hit
+    /// region, or the whole window when none is set) receive mouse input again
+    /// (`false`).
+    ///
+    /// Implemented with a hidden/shown input window layered above the visual
+    /// window, so pass-through works across processes and does not disturb the
+    /// rendered pixels. Takes effect immediately.
     pub fn set_click_through(&self, enable: bool) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT,
-        };
-        unsafe {
-            let mut ex = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE) as u32;
-            if enable {
-                ex |= WS_EX_TRANSPARENT.0;
-            } else {
-                ex &= !WS_EX_TRANSPARENT.0;
-            }
-            let _ = SetWindowLongPtrW(self.hwnd, GWL_EXSTYLE, ex as isize);
-        }
+        self.click_through.store(enable, Ordering::Relaxed);
+        let cmd = if enable { SW_HIDE } else { SW_SHOWNOACTIVATE };
+        let _ = unsafe { ShowWindow(self.hit_hwnd, cmd) };
+    }
+
+    /// True when all mouse input currently passes through the overlay.
+    pub fn is_click_through(&self) -> bool {
+        self.click_through.load(Ordering::Relaxed)
+    }
+
+    /// Replace the rounded-rectangle panel that keeps mouse input while
+    /// `click_through` is false (window-local physical pixels). `None` makes the
+    /// whole window interactive. Takes effect on the next hit test.
+    pub fn set_hit_region(&self, region: Option<HitRegion>) {
+        unsafe { apply_hit_region(self.hit_hwnd, region) };
     }
 
     /// Window size in physical pixels.
@@ -426,15 +617,78 @@ impl Overlay {
 
 /// Drain pending window messages (handles WM_QUIT). Returns false when the app should exit.
 pub fn pump_messages() -> bool {
+    pump_messages_tracked().0
+}
+
+/// Like [`pump_messages`], and also reports whether a system setting or theme
+/// change (`WM_SETTINGCHANGE`, `WM_THEMECHANGED`) was seen in the queue since the
+/// last call. Hosts that follow system preferences (for example
+/// `liquidglass-overlay`'s reduced-transparency / high-contrast fallback) re-query
+/// them when the flag is true.
+///
+/// Returns `(alive, settings_changed)`; `alive` is false once `WM_QUIT` arrived.
+pub fn pump_messages_tracked() -> (bool, bool) {
     let mut msg = MSG::default();
+    let mut settings_changed = false;
     unsafe {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT {
-                return false;
+                return (false, settings_changed);
+            }
+            if msg.message == WM_SETTINGCHANGE || msg.message == WM_THEMECHANGED {
+                settings_changed = true;
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
-    true
+    (true, settings_changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HitRegion;
+
+    #[test]
+    fn hit_region_whole_panel_and_rounded_corners() {
+        let r = HitRegion {
+            x: 65.0,
+            y: 65.0,
+            width: 1075.0,
+            height: 600.0,
+            radius: 50.0,
+        };
+        // Inside the straight edges and the centre.
+        assert!(r.contains(65.0, 65.0 + 50.0));
+        assert!(r.contains(600.0, 300.0));
+        assert!(r.contains(65.0 + 1075.0 - 0.5, 65.0 + 300.0));
+        // The extreme bottom-right pixel lies in the corner square outside the arc.
+        assert!(!r.contains(65.0 + 1075.0 - 0.5, 65.0 + 600.0 - 0.5));
+        // Shadow margin outside the panel rectangle.
+        assert!(!r.contains(64.9, 300.0));
+        assert!(!r.contains(10.0, 10.0));
+        assert!(!r.contains(600.0, 65.0 + 600.0));
+        // Corner square, just outside the arc (corner centre is (115, 115)).
+        assert!(!r.contains(66.0, 66.0));
+        // Corner arc is inside at the diagonal (115 - 50/sqrt2, same), outside just
+        // beyond the 45-degree point of the arc.
+        let d = 50.0 / 2.0_f32.sqrt();
+        assert!(r.contains(115.0 - d + 0.5, 115.0 - d + 0.5));
+        assert!(!r.contains(115.0 - d - 0.5, 115.0 - d - 0.5));
+    }
+
+    #[test]
+    fn hit_region_zero_radius_is_rectangle() {
+        let r = HitRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+            radius: 0.0,
+        };
+        assert!(r.contains(0.0, 0.0));
+        assert!(r.contains(9.9, 9.9));
+        assert!(!r.contains(10.0, 5.0));
+        assert!(!r.contains(-0.1, 5.0));
+    }
 }

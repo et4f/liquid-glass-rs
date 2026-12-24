@@ -139,6 +139,19 @@ Status as of 2026-12-23.
       each and 8-10 % GPU 3D-engine utilization for the pair
       (`docs/performance.md`). Verified semantics: each glass refracts the desktop
       beneath both panels; the upper glass occludes the lower one in the overlap.
+- [x] Shape-aware hit-testing: two-window overlay (layered+transparent visual
+      window + invisible `SetWindowRgn` rounded-rect input window), `HitRegion`,
+      `OverlayConfig::hit_region`, `Overlay::{input_hwnd, set_hit_region,
+      set_click_through}`, batched `DeferWindowPos` moves; shadow margin and
+      corners click through, real `SendInput` click test verified, pixels unchanged.
+- [x] System preference policy: `prefs::SystemPreferences` (high contrast,
+      transparency effects, client animations / UI effects, app theme);
+      `Config::respect_system_preferences` (default on) applies opaque solid fill
+      (shader `P7`; high contrast uses `COLOR_WINDOW` and no shadow) and reduced
+      motion for `Pacing::Adaptive`; live refresh on `WM_SETTINGCHANGE` /
+      `WM_THEMECHANGED` via `pump_messages_tracked`; CLI `--ignore-system-prefs`.
+      Verified on the dev machine (transparency off -> solid fallback, 1 frame
+      rendered vs live glass), one unit test suite (`prefs`, `effective_appearance`).
 
 ## Milestone 3 — SDK
 

@@ -8,7 +8,8 @@
 //!         [--wgc | --wgc-window TITLE] [--hdr-output auto|off|force] [--no-exclude]
 //!         [--click-through] [--shot PATH] [--dump-mirror PATH] [--trace N]
 //!         [--no-render] [--simulate-lost-after SECONDS] [--stats]
-//!         [--pacing on-demand|adaptive|refresh] [--pacing-idle MS]`
+//!         [--pacing on-demand|adaptive|refresh] [--pacing-idle MS]
+//!         [--ignore-system-prefs]`
 
 use std::time::{Duration, Instant};
 
@@ -103,6 +104,7 @@ fn run() -> windows::core::Result<()> {
         .unwrap_or(0);
     let no_render = args.iter().any(|a| a == "--no-render");
     let click_through = args.iter().any(|a| a == "--click-through");
+    let ignore_system_prefs = args.iter().any(|a| a == "--ignore-system-prefs");
     let stats = args.iter().any(|a| a == "--stats");
     let scale_arg: Option<f32> = arg_value(&args, "--scale").and_then(|v| v.parse().ok());
     let simulate_lost_after: Option<f32> =
@@ -155,6 +157,7 @@ fn run() -> windows::core::Result<()> {
         hdr_output,
         pacing,
         pacing_idle: Duration::from_millis(pacing_idle_ms),
+        respect_system_preferences: !ignore_system_prefs,
         ..Default::default()
     };
     let mut app = match GlassOverlay::with_config(config) {
@@ -216,6 +219,19 @@ fn run() -> windows::core::Result<()> {
         "pacing: {pacing:?} (idle {pacing_idle_ms} ms), frame-latency waitable: {}",
         app.overlay().is_frame_paced()
     );
+    {
+        let prefs = app.system_preferences();
+        eprintln!(
+            "system prefs ({}): high_contrast={}, transparency={}, animations={}, ui_effects={}, light_theme={} -> {}",
+            if ignore_system_prefs { "ignored" } else { "respected" },
+            prefs.high_contrast,
+            prefs.transparency_enabled,
+            prefs.animations_enabled,
+            prefs.ui_effects_enabled,
+            prefs.light_theme,
+            if app.uses_opaque_fallback() { "opaque solid fallback" } else { "live glass" }
+        );
+    }
 
     let started = Instant::now();
     let mut debug_dumped = false;

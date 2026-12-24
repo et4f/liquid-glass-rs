@@ -58,8 +58,10 @@ struct BlurConstants {
 /// Uniforms of the glass pass. Field order matches `GlassParams` in the shader.
 ///
 /// Built with [`GlassParams::new`]; the fields are `float4` rows in the order the
-/// HLSL constant buffer reads them (P0..P6). `p6[3]` is reserved for the output
-/// encoding flag and is overwritten by [`GlassRenderer::draw_glass`].
+/// HLSL constant buffer reads them (P0..P7). `p6[3]` is reserved for the output
+/// encoding flag and is overwritten by [`GlassRenderer::draw_glass`]; `p7[3] != 0`
+/// switches the glass pass to the opaque fallback colour in `p7[..3]` (reduced
+/// transparency / high contrast), bypassing the backdrop sample.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GlassParams {
@@ -77,6 +79,8 @@ pub struct GlassParams {
     pub p5: [f32; 4],
     /// P6: tint rgb, output encoding flag (1 = linear scRGB).
     pub p6: [f32; 4],
+    /// P7: opaque fallback fill linear rgb, enabled flag (1 = solid fill).
+    pub p7: [f32; 4],
 }
 
 impl GlassParams {
@@ -110,6 +114,7 @@ impl GlassParams {
                 1.0 / backdrop_size[1],
             ],
             p6: [m.tint[0], m.tint[1], m.tint[2], 0.0],
+            p7: [0.0, 0.0, 0.0, 0.0],
         }
     }
 }

@@ -9,7 +9,7 @@ pub mod shader;
 pub mod timer;
 
 pub use app::{GlassControl, GlassItem};
-pub use overlay::{Overlay, OverlayConfig};
+pub use overlay::{HitRegion, Overlay, OverlayConfig};
 pub use render::{
     backdrop_margin, read_texture_rgba8, read_texture_scrgb_f32, BackdropEncoding, Device,
     GlassParams, GlassRenderer, OutputEncoding,

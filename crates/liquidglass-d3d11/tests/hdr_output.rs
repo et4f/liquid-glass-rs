@@ -189,6 +189,7 @@ fn fp16_composition_overlay_presents_hdr_frame() {
             exclude_from_capture: true,
             hdr: true,
             click_through: false,
+            hit_region: None,
         },
     )
     .unwrap();

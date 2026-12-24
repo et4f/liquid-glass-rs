@@ -83,6 +83,7 @@ cbuffer GlassParams : register(b0) {
     float4 P4; // lightDir.xy, shadowAlpha, shadowBlur
     float4 P5; // shadowOffset.xy, 1 / backdropWidth, 1 / backdropHeight
     float4 P6; // tint.rgb, P6.w = 1 writes linear scRGB (HDR float target) instead of sRGB-encoded output
+    float4 P7; // opaque fallback fill linear rgb (reduced transparency / high contrast), P7.w = 1 enables it
 };
 
 float sdRoundRect(float2 q, float2 b, float r) {
@@ -182,9 +183,13 @@ float4 GlassPS(VSOut i) : SV_Target {
     //     alpha. Values > 1.0 are kept: linear light is written unscaled, so
     //     highlights from an HDR scRGB backdrop pass through unclipped.
     float outAlpha = coverage + shadowA * (1.0 - coverage);
+    // Opaque fallback (reduced transparency / high contrast): the panel is filled
+    // with a solid colour instead of sampling the backdrop. The drop shadow outside
+    // the shape is kept (shadowAlpha is controlled by the material).
     // Linear output cannot represent negative light (saturation > 1 over a bright
     // highlight overshoots below zero); clamp to 0. The sRGB branch saturates too.
-    float3 outColor = (P6.w > 0.5) ? max(col, 0.0) : linearToSrgb(col);
+    float3 outColor = (P7.w > 0.5) ? P7.rgb : max(col, 0.0);
+    outColor = (P6.w > 0.5) ? outColor : linearToSrgb(outColor);
     return float4(outColor * coverage, outAlpha);
 }
 "#;

@@ -35,7 +35,10 @@ DirectComposition. wgpu is deliberately deferred (see
    normals, Snell refraction with per-channel IOR, Schlick Fresnel rim, edge
    hairline, drop shadow, then either `linear → sRGB` encode (`OutputEncoding::Srgb`)
    or linear scRGB output with negatives clamped (`OutputEncoding::Scrgb`,
-   `P6.w = 1.0` set by the renderer), premultiplied alpha output.
+   `P6.w = 1.0` set by the renderer), premultiplied alpha output. `P7.w = 1.0`
+   switches to the opaque fallback fill `P7.rgb` (linear), skipping the backdrop
+   sample (reduced transparency / high contrast; shadow stays controlled by the
+   material, opaque alpha).
 
 Passes 1–3 run only over the **ROI** covering the overlay window padded by
 `backdrop_margin(material)` (refraction reach + blur kernel + slack), so GPU
@@ -77,9 +80,28 @@ use it behind `--stats` (numbers in `performance.md`).
 - Flip-model buffers rotate on every `Present`, so `Overlay::rtv()` re-queries
   `GetBuffer(0)` each frame and caches one RTV per physical buffer (two in
   total). Drawing through a stale RTV would present an outdated or blank frame.
-- `OverlayConfig::click_through` (or `Overlay::set_click_through(true)`) adds
-  `WS_EX_TRANSPARENT` so mouse input passes to the windows below the panel.
-  `Overlay::move_to(x, y)` repositions the window without resizing.
+- Hit-testing uses two windows. The *visual* window (`Overlay::hwnd()`) is
+  `WS_EX_LAYERED | WS_EX_TRANSPARENT` (plus `WS_EX_NOREDIRECTIONBITMAP |
+  WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) with
+  `SetLayeredWindowAttributes(0, 255, LWA_ALPHA)`: DWM still composes its
+  DirectComposition swap chain, but the window never receives mouse input, so
+  clicks pass to the windows below across processes (plain `WS_EX_TRANSPARENT`
+  without `WS_EX_LAYERED` did not, and `WM_NCHITTEST -> HTTRANSPARENT` only works
+  within the same thread). Directly above it sits the invisible *input* window
+  (`Overlay::input_hwnd()`), identical class/title-except-`.input`, with no
+  content; its input region is `OverlayConfig::hit_region` (`HitRegion`, a
+  rounded rectangle in window-local pixels) applied with
+  `SetWindowRgn(CreateRoundRectRgn(..))`, or the whole window when `None`. Only
+  the rounded panel takes mouse input; the shadow margin and the corner squares
+  outside the arc click through. `Overlay::set_hit_region` / `set_click_through`
+  update it at runtime (`click_through = true` hides the input window, so the
+  whole panel passes clicks). `Overlay::move_to(x, y)` moves both windows
+  together with `BeginDeferWindowPos` / `DeferWindowPos` (no one-frame
+  misalignment) and never resizes. Verified against a target window with real
+  `SendInput` clicks (panel centre intercepted, margin passes through) and
+  pixel-identical swap-chain output. `liquidglass-d3d11::overlay::
+  pump_messages_tracked` reports `WM_SETTINGCHANGE` / `WM_THEMECHANGED` for
+  hosts that follow system preferences.
 - `WDA_EXCLUDEFROMCAPTURE` hides the window from every capture path (DXGI
   duplication, screenshots, recording). It is optional (`--no-exclude` in the
   demo) and it is what keeps the overlay out of its own backdrop.
@@ -290,7 +312,8 @@ its box never need a copy.
 | `--pacing-idle MS` | idle window of `--pacing adaptive` in milliseconds (default 500) |
 | `--stats` | print per-frame timing percentiles on exit: swap chain frame-slot wait (paced frames), CPU render start→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
 | `--no-exclude` | do not set `WDA_EXCLUDEFROMCAPTURE` (window visible in screenshots) |
-| `--click-through` | add `WS_EX_TRANSPARENT` so clicks pass to windows below |
+| `--click-through` | hide the input window so clicks pass through the whole panel to windows below |
+| `--ignore-system-prefs` | always draw live glass instead of following Windows preferences (transparency off / high contrast -> opaque solid fill, animations off -> no adaptive pacing after moves) |
 | `--shot PATH` | read the swap chain back buffer to PNG once (alpha over checkerboard); FP16 HDR back buffers are read as scRGB and converted to SDR sRGB for the PNG |
 | `--dump-mirror PATH` | read the desktop mirror to PNG once |
 | `--trace N` | print dirty/move rect counts of the first N changed frames |

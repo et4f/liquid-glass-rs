@@ -31,7 +31,7 @@ check would do, not what has been run.
 
 | Scenario | Risk | Current state / test idea |
 |---|---|---|
-| Clicking through the glass to the app underneath | The whole overlay window rect (1928×1168 at 200 %, including the 104 px shadow margin around the 1720×960 panel) is one hit-test rectangle. | `Config::click_through` defaults to `false`; CLI `--click-through` sets only `WS_EX_TRANSPARENT` on a `WS_EX_NOREDIRECTIONBITMAP` DirectComposition window. Microsoft documentation says `WS_EX_TRANSPARENT` alone affects paint order; mouse pass-through is specified for layered windows (`WS_EX_LAYERED`). `WM_NCHITTEST` probe on the running overlay returned `HTCLIENT` (1) at both the panel centre and the shadow margin in default *and* `--click-through` mode. Needs a real click regression test against a target window; likely fix is a `WM_NCHITTEST` handler (shape-aware) or documented `WS_EX_LAYERED` fallback. |
+| Clicking through the glass to the app underneath | The overlay used to be one hit-test rectangle including the shadow margin, and `WS_EX_TRANSPARENT` without `WS_EX_LAYERED` did not pass clicks across processes. | **Done:** the overlay window is now two windows — a visual `WS_EX_LAYERED \| WS_EX_TRANSPARENT` DirectComposition window that never takes mouse input, and an invisible input window whose region (`SetWindowRgn`) is the panel's rounded rectangle (`HitRegion`). Verified with real `SendInput` clicks: panel centre is intercepted by the overlay, the shadow margin and corners pass through, `--click-through` passes the panel centre too; swap-chain pixels unchanged. |
 | IME candidate box, touch keyboard, handwriting panel | Topmost z-order decides whether the candidate box is above or below the glass; echo filter only prevents stale copies. | Manual checklist: Chinese/Japanese input while typing under and next to the panel, candidate moved/resized, Esc cancel; on-screen keyboard. |
 | Start menu, quick settings, notification centre, taskbar flyouts, Alt-Tab / Task View, context menus, tooltips, Snipping Tool | Same topmost band; a `WS_EX_TOPMOST` overlay can cover system UI or sit behind an active topmost app. | Manual / scripted matrix with `Win+L`? no — Win key, Alt-Tab, right-click, hover tooltip, Win+Shift+S. Check focus is never stolen (`WS_EX_NOACTIVATE` already set). |
 | UAC secure desktop, lock screen, other virtual desktops | Overlay is not on the secure desktop (expected); capture stops and must recover on return. | Lock / unlock, UAC prompt, virtual desktop switch, fast user switching; expect capture-loss path to recreate. |
@@ -69,18 +69,21 @@ check would do, not what has been run.
 ### 4. Themes, accessibility and visual legibility
 
 These are the "theme" cases most likely to be asked about for a public library.
-Today the library reads none of these OS preferences; all materials always render
-the full lens + transparency, and pacing is unaffected by motion preferences.
+`liquidglass_overlay::prefs::SystemPreferences` reads the listed preferences through
+public APIs; `Config::respect_system_preferences` (default on) applies opaque solid
+fill for transparency off / high contrast (high contrast also removes the shadow)
+and reduced-motion behaviour for `Pacing::Adaptive`; changes apply live on
+`WM_SETTINGCHANGE` / `WM_THEMECHANGED`; CLI `--ignore-system-prefs` forces live glass.
 
 | Preference | Where Windows stores it | Expected behaviour for a production glass library | Current state |
 |---|---|---|---|
-| Light / dark app & system theme | `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` `AppsUseLightTheme`, `SystemUsesLightTheme`; `WM_SETTINGCHANGE` (`ImmersiveColorSet`) | Tint / rim / shadow settle per theme; react live to change | Not read; panels use fixed material |
-| Contrast themes (Aquatic, Desert, Dusk, Night sky) | `SystemParametersInfo(SPI_GETHIGHCONTRAST)` (`HIGHCONTRASTW`); Settings > Accessibility > Contrast themes | Opaque or near-opaque fallback, disable refraction; system-colour rim; target text contrast ≥ 4.5:1 | Not detected |
-| Transparency effects off | `Personalize\EnableTransparency` = 0 / `UISettings.AdvancedEffectsEnabled` | Reduce to opaque material as Windows does for Mica/Acrylic | Not read; dev machine currently has this set to 0 and the overlay still renders translucent |
-| Animation effects / reduced motion off | `SystemParametersInfo(SPI_GETCLIENTAREAANIMATION)`; `UISettings.AnimationsEnabled` | No spring/slide motion; snap repositioning; `Adaptive` behaves like static or skips animations | Not read; dev machine reports `animations=false` |
+| Light / dark app & system theme | `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize` `AppsUseLightTheme`, `SystemUsesLightTheme`; `WM_SETTINGCHANGE` (`ImmersiveColorSet`) | Tint / rim / shadow settle per theme; react live to change | `AppsUseLightTheme` is read for the solid fallback colour (dark `#202020` / light `#F3F3F3`); live glass material still uses fixed tint/rim |
+| Contrast themes (Aquatic, Desert, Dusk, Night sky) | `SystemParametersInfo(SPI_GETHIGHCONTRAST)` (`HIGHCONTRASTW`); Settings > Accessibility > Contrast themes | Opaque or near-opaque fallback, disable refraction; system-colour rim; target text contrast ≥ 4.5:1 | Detected (`SystemPreferences::high_contrast`): opaque fill with system `COLOR_WINDOW` colour, no shadow, no blur; live reaction via `WM_SETTINGCHANGE`/`WM_THEMECHANGED`. Contrast ratio not yet measured with a test card |
+| Transparency effects off | `Personalize\EnableTransparency` = 0 / `UISettings.AdvancedEffectsEnabled` | Reduce to opaque material as Windows does for Mica/Acrylic | Read (`transparency_enabled`); opaque theme surface fill, no blur/redraw on backdrop changes. Dev machine has it set to 0, so default CLI run now shows the solid fallback; `--ignore-system-prefs` shows live glass |
+| Animation effects / reduced motion off | `SystemParametersInfo(SPI_GETCLIENTAREAANIMATION)`; `UISettings.AnimationsEnabled` | No spring/slide motion; snap repositioning; `Adaptive` behaves like static or skips animations | Read (`animations_enabled`, `ui_effects_enabled`): `Pacing::Adaptive` does not extend refresh-locked pacing on a move when reduced motion applies. Dev machine reports `animations=false`; explicit `set_paced(true)` is still honoured |
 | Text scaling / Magnifier / DPI | Settings > Accessibility > Text size, per-monitor DPI | Physical pixel layout stays crisp; in-app controls honour text scale | DPI scaling done for overlay; text scaling in in-app controls untested |
 | Colour filters / Night light / high contrast pointer | Settings > Accessibility > Colour filters; Night light | Applies post-composition in DWM for overlays; don't encode information in colour alone | Not tested |
-| System accent colour / transparency toggle while running | `WM_SETTINGCHANGE` / `WM_DWMCOLORIZATIONCOLORCHANGED` | Optional system-tinted material updates live | No notification handling |
+| System accent colour / transparency toggle while running | `WM_SETTINGCHANGE` / `WM_DWMCOLORIZATIONCOLORCHANGED` | Optional system-tinted material updates live | Preferences re-queried on `WM_SETTINGCHANGE` / `WM_THEMECHANGED` (verified structure; live toggle not scripted); accent colour not used |
 
 Contrast check method: render a deterministic test card behind the glass (pure
 white, pure black, saturated primaries, grey ramp, 12 pt CJK + Latin text), capture
@@ -115,13 +118,15 @@ contrast theme with a contrast-ratio check for visible text (WCAG 2.2 G18).
 
 ## Recommended next steps (priority order)
 
-1. **Input hit-testing:** decide overlay semantics — decorative (default
-   click-through must actually pass clicks) vs interactive (shape-aware
-   `WM_NCHITTEST`, shadow margin `HTTRANSPARENT`). Add a real-click regression
-   test with a deterministic target window.
-2. **System preference policy:** read high contrast, transparency effects and
-   client-area animation settings; provide opaque fallback and reduced-motion
-   behaviour; expose an override in `Config`; document.
+1. **Input hit-testing:** done — two-window hit-testing (layered+transparent
+   visual window + rounded-rect `SetWindowRgn` input window), real-click verified.
+   Optional follow-up: an automated in-CI regression needs an interactive desktop,
+   so the click test stays a manual/opt-in script.
+2. **System preference policy:** done — `SystemPreferences`, `Config::respect_system_preferences`,
+   opaque `P7` fallback, reduced-motion pacing, live `WM_SETTINGCHANGE` refresh,
+   CLI `--ignore-system-prefs`; solid fallback verified on the dev machine
+   (transparency off). Remaining: scripted high-contrast toggle + contrast-ratio
+   test card.
 3. **Theme / DPI test harness (opt-in, not in CI):** synthetic test-card backdrop
    (white / black / saturated / checkerboard / text) + snapshot-and-restore theme
    switch + `--shot` captures per state + pixel diff against baselines.
