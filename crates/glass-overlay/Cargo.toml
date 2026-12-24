@@ -1,0 +1,18 @@
+[package]
+name = "glass-overlay"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "One-call liquid-glass overlays and controls for Windows desktop apps (desktop or window backdrop)."
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+repository.workspace = true
+
+[dependencies]
+glass-backdrop.workspace = true
+glass-core.workspace = true
+glass-d3d11.workspace = true
+png = "0.17"
+windows.workspace = true

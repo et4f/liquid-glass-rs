@@ -1,0 +1,288 @@
+# Rendering backends
+
+## Current backend: D3D11 + DirectComposition (Windows)
+
+`crates/glass-d3d11` is the only backend. It targets Windows 10+ with D3D11
+feature level 11.0/11.1 hardware, flip-model composition swap chains and
+DirectComposition. wgpu is deliberately deferred (see
+`decisions/0001-d3d11-first-wgpu-later.md`).
+
+### Device and resources
+
+- One `ID3D11Device` (created with `D3D11_CREATE_DEVICE_BGRA_SUPPORT`) shared by
+  the capture, the blur chain, the glass pass and the swap chain, so no resource
+  crosses devices and nothing is shared across adapters.
+- Blur chain: three `B8G8R8A8_UNORM` textures at half the backdrop resolution
+  (`down`, `h`, `v`), each with a render-target view and a shader-resource view.
+- Two dynamic constant buffers: `BlurParams` (48 B) and `GlassParams` (112 B).
+- One linear clamp sampler.
+- Shaders compiled at runtime from `shader.rs` via `D3DCompile` (`vs_5_0`,
+  `ps_5_0`); a single full-screen triangle is drawn with `Draw(3, 0)` and no
+  vertex or index buffers.
+
+### Passes per redraw
+
+1. **Downsample** (full backdrop → `down`, half resolution): one bilinear tap per
+   half-res pixel, no offsets, and `sRGB → linear` decode (flag in `WeightsB.y`;
+   skipped for a linear HDR backdrop).
+2. **Horizontal Gaussian** (`down` → `h`, 9 taps).
+3. **Vertical Gaussian** (`h` → `v`, 9 taps).
+   `sigma_half = max(0.2 * blur_px, 0.35)`, weights normalised on the CPU.
+   `down`, `h`, `v` are `B8G8R8A8_UNORM` for SDR output and `R16G16B16A16_FLOAT`
+   for HDR output (`OutputEncoding::Scrgb`), where they hold linear light
+   unclipped.
+4. **GlassPS** into the swap chain back buffer: analytic rounded-rect SDF, bevel
+   normals, Snell refraction with per-channel IOR, Schlick Fresnel rim, edge
+   hairline, drop shadow, then either `linear → sRGB` encode (`OutputEncoding::Srgb`)
+   or linear scRGB output with negatives clamped (`OutputEncoding::Scrgb`,
+   `P6.w = 1.0` set by the renderer), premultiplied alpha output.
+
+Passes 1–3 run only over the **ROI** covering the overlay window padded by
+`backdrop_margin(material)` (refraction reach + blur kernel + slack), so GPU
+cost tracks the glass size instead of the screen resolution: on a 2560×1600
+output with an 860×480 panel the blur covers about 1076×696 px at half
+resolution.
+
+Timing: `glass_d3d11::GpuTimer` (module `timer`) brackets frames with a
+`D3D11_QUERY_TIMESTAMP_DISJOINT` query and up to 4 `D3D11_QUERY_TIMESTAMP`
+marks in a ring of 8 slots; `collect` reads finished frames with
+`D3D11_ASYNC_GETDATA_DONOTFLUSH` and returns the milliseconds between marks, so
+it can measure blur vs glass passes without stalling the pipeline. The demos
+use it behind `--stats` (numbers in `performance.md`).
+
+### Composition
+
+- `Overlay` creates a `WS_POPUP | WS_VISIBLE` window with
+  `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`.
+- Swap chain: `CreateSwapChainForComposition`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`,
+  `DXGI_ALPHA_MODE_PREMULTIPLIED`, 2 buffers, `SetMaximumFrameLatency(1)`.
+  Format is `B8G8R8A8_UNORM` (sRGB output) or, with `OverlayConfig { hdr: true }`,
+  `R16G16B16A16_FLOAT` plus `SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)`
+  (linear scRGB HDR output; see the HDR output section below).
+- `IDCompositionDevice::CreateTargetForHwnd(hwnd, topmost=true)`, one visual
+  bound to the swap chain as content; `Present(1, 0)` syncs to the compositor.
+- Flip-model buffers rotate on every `Present`, so `Overlay::rtv()` re-queries
+  `GetBuffer(0)` each frame and caches one RTV per physical buffer (two in
+  total). Drawing through a stale RTV would present an outdated or blank frame.
+- `OverlayConfig::click_through` (or `Overlay::set_click_through(true)`) adds
+  `WS_EX_TRANSPARENT` so mouse input passes to the windows below the panel.
+  `Overlay::move_to(x, y)` repositions the window without resizing.
+- `WDA_EXCLUDEFROMCAPTURE` hides the window from every capture path (DXGI
+  duplication, screenshots, recording). It is optional (`--no-exclude` in the
+  demo) and it is what keeps the overlay out of its own backdrop.
+- Dropping an `Overlay` destroys its window (`Drop` -> `DestroyWindow`).
+
+### Backdrop sources
+
+| Level | Source | Status |
+|---|---|---|
+| 1 | Application's own scene texture (in-app control, same frame) | implemented (`GlassControl::draw`, batch `draw_batch`) |
+| 2 | DXGI Desktop Duplication (full screen, dirty rects) | implemented (`glass-backdrop`) |
+| 3 | Windows Graphics Capture (monitor- or window-scoped fallback) | implemented (`glass-backdrop::wgc::WgcCapture`: `new` for a monitor, `new_for_window` for an `HWND`; `--wgc` / `--wgc-window`); no echo filter |
+| 4 | DWM composition brush, Acrylic/Mica, Magnification/Thumbnail | fallback ideas, not implemented |
+| 5 | Procedural / static texture | used by the playground and tests |
+
+### "Zero copy" vocabulary
+
+The brief asks to be precise about copies. In this engine:
+
+- **No CPU pixel readback** in the frame path: the only readbacks are the
+  diagnostic `--shot` / `--dump-mirror` helpers, which stall the pipeline once.
+- **GPU-internal copy**: Desktop Duplication hands over a GPU texture; we copy
+  only the dirty rectangles into our own mirror texture with
+  `CopySubresourceRegion` on the same device and context. This is cheap but it
+  is a copy — it is not literally zero-copy.
+- **No cross-device or cross-API sharing** is involved yet. If wgpu is added,
+  the D3D11↔wgpu share path must be measured before claiming any cost.
+
+### Capture loop (`glass-overlay` library -> `glass-backdrop` + `glass-d3d11`)
+
+The orchestration lives in the `glass_overlay` library (`crates/glass-overlay/src/lib.rs`,
+`GlassOverlay`); the `glass-overlay` binary is a thin CLI demo on top of it.
+`GlassOverlay::new(Source::dxgi())?.run()` is the one-line entry; `Source` also
+selects WGC monitor, WGC window by title, or WGC by `HWND`. `pump(timeout_ms)` is
+one step of the loop below and returns a `Step` (kind, changed flag, timings);
+`run` / `run_for` loop around it.
+
+1. `AcquireNextFrame(timeout)` on the duplication object.
+2. `LastPresentTime == 0` → pointer-only frame, release and skip.
+3. Read dirty rects (`GetFrameDirtyRects`) and move rects (`GetFrameMoveRects`).
+4. Process move destinations, then dirty rects: clamp to the output, skip any
+   rect fully inside the ignore set (overlay window box + hardware cursor box),
+   copy the rest with `CopySubresourceRegion`.
+5. If nothing was copied → `Frame::Echo` (own presentation echoed back) → skip.
+   If at least one rect was copied → `Frame::Changed`; the caller tests whether
+   any copied rect intersects the glass ROI and only then re-blurs and redraws.
+6. `DXGI_ERROR_ACCESS_LOST` is reported by `is_access_lost`. `GlassOverlay`
+   drops the old capture, retries opening the source every 250 ms (pumping window
+   messages) until the run deadline (`run_for`) or the window quits, recreates the
+   renderer if the output size or the backdrop/output encoding changed, re-creates
+   the overlay swap chain if the HDR state changed, otherwise only moves the
+   window (`Overlay::move_to`), and recomputes the layout; the first frame from
+   the new capture re-blurs and redraws. `GlassOverlay::simulate_capture_loss()`
+   (`--simulate-lost-after SECONDS`) forces this path once for testing.
+
+The hardware cursor is tracked through `PointerPosition` and
+`GetFramePointerShape`; its bounding box is `Position - HotSpot` plus the shape
+size. The cursor is not part of the duplicated image, so changes confined to
+its box never need a copy.
+
+### WGC fallback (`glass-backdrop::wgc::WgcCapture`)
+
+- `WgcCapture::new(device, context, output_index)` (monitor): `IDXGIOutput` →
+  `DesktopCoordinates` centre → `MonitorFromPoint` → `IGraphicsCaptureItemInterop::CreateForMonitor`
+  → `Direct3D11CaptureFramePool::CreateFreeThreaded(format, 2, size)` →
+  `CreateCaptureSession` + `StartCapture`. `format` is `R16G16B16A16Float`
+  (mirror `R16G16B16A16_FLOAT`, `is_hdr() == true`) when the output's
+  `IDXGIOutput6::GetDesc1().ColorSpace` is HDR (scRGB G10 or PQ G2084), otherwise
+  `B8G8R8A8UIntNormalized` (mirror `B8G8R8A8_UNORM`). Cursor capture and the
+  capture border are turned off.
+- `WgcCapture::new_for_window(device, context, hwnd)` (window): same start-up
+  with `CreateForWindow(hwnd)`; `output_rect()` is `GetWindowRect(hwnd)` resized
+  to `item.Size()`; always 8-bit sRGB. The mirror holds that window's pixels
+  (including its title bar/frame), independent of what is on top of it — so the
+  glass can refract one specific window even when other windows overlap it.
+  Closing the window closes the item → `DXGI_ERROR_ACCESS_LOST`.
+- A `FrameArrived` handler on a worker pushes the frame into an `mpsc` channel;
+  `acquire(timeout, _ignore)` waits on the channel (timeout → `Frame::Idle`),
+  copies the newest frame into the mirror (`CopyResource`, or
+  `CopySubresourceRegion` if the size changed), closes the frame and returns
+  `Frame::Changed`. Frames arrive only when the captured content changes.
+- `item.Closed` or a closed channel is mapped to `DXGI_ERROR_ACCESS_LOST`, so the
+  demo's recovery path is identical for every mode.
+- No dirty rects and **no echo filtering**: WGC always returns whole frames and
+  the glass overlay is part of the screen unless it is excluded. For monitor
+  capture with the default `WDA_EXCLUDEFROMCAPTURE` that is fine; with
+  `--no-exclude` the overlay captures itself and renders a black panel
+  (expected). Window capture needs no exclusion: the overlay is not part of the
+  captured window. `last_copied()` / `last_dirty()` report the whole capture, so
+  every delivered frame counts as relevant. `pointer_rect()` is `None` (cursor
+  capture is disabled).
+- Latency: each frame's `SystemRelativeTime` (100 ns on the interrupt clock) is
+  mapped into QPC ticks in `acquire` by sampling `QueryInterruptTime` and
+  `QueryPerformanceCounter` together and subtracting the frame age;
+  `last_present_time()` returns that QPC value, so `--stats` reports
+  capture→present latency for WGC exactly like DXGI's `LastPresentTime`.
+- Cost per delivered frame: one GPU copy of the full capture into the mirror, no
+  CPU readback. Negligible against a 60 fps stream, more than DXGI's dirty-rect
+  copies when the screen is mostly static.
+
+### Multi-monitor, DPI, HDR
+
+- The demo is per-monitor DPI aware v2 and works in physical pixels.
+- `glass_backdrop::list_outputs(&device.device)` enumerates the adapter's
+  outputs (`EnumOutputs` order) with index, GDI name, desktop rect, primary flag,
+  effective DPI (`GetDpiForMonitor(MDT_EFFECTIVE_DPI)`), `BitsPerColor`, HDR flag
+  and raw `DXGI_COLOR_SPACE_TYPE` from `IDXGIOutput6::GetDesc1()`. The demo's
+  `--list-outputs` prints this table and exits; `--output INDEX` selects the
+  output for DXGI and WGC monitor capture.
+- DPI-aware sizing: the demo takes `scale = output_dpi / 96` of the output that
+  hosts the captured target (override with `--scale F`), lays out the panel in
+  logical pixels (860×480 DIP → physical `860·scale` × `480·scale`) and scales
+  the pixel-valued material lengths with `Material::scaled(scale)` (bevel,
+  thickness, blur, shadow blur/offset; dimensionless fields unchanged). On this
+  200 % machine the panel is 1720×960 physical px; `--scale 1` gives the old
+  fixed physical size. The overlay window itself is positioned with physical
+  desktop coordinates (`SetWindowPos`), so negative virtual-desktop coordinates of
+  secondary outputs left/above the primary work in the same conversion.
+  Not exercised on a real second monitor here (single-output machine).
+- HDR backdrops: an HDR output (color space scRGB G10 or HDR10 PQ) is captured
+  as `R16G16B16A16_FLOAT` scRGB-linear: `DesktopCapture` picks the mirror format
+  from the output color space and re-creates the mirror if the first frame's
+  actual format differs (`rebuild_mirror`); `WgcCapture` uses the
+  `R16G16B16A16Float` pixel format. `is_hdr()` reports it. The renderer is told
+  how to read the backdrop with `BackdropEncoding::Linear` (no sRGB decode in the
+  blur downsample; `BackdropEncoding::Srgb` is the default). Verified without an
+  HDR display by `crates/glass-d3d11/tests/hdr_backdrop.rs`, which renders the
+  same linear colour from an `R16G16B16A16_FLOAT` linear backdrop and from its
+  8-bit sRGB encoding and requires the resulting glass pixels to match within
+  6/255. In-app scenes are sRGB by default; `GlassControl::with_encodings` sets
+  the scene and output encodings (`BackdropEncoding::Linear` /
+  `OutputEncoding::Scrgb` for an FP16 linear scRGB scene and target).
+- HDR output: with `HdrOutput::Auto` (the default) and an HDR backdrop — or
+  `HdrOutput::Force` regardless of the backdrop — the composition swap chain is
+  created as `R16G16B16A16_FLOAT` with `DXGI_ALPHA_MODE_PREMULTIPLIED`
+  (`OverlayConfig { hdr: true, .. }`) and `IDXGISwapChain3::SetColorSpace1(
+  DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)` is called on it: linear scRGB where
+  1.0 is SDR white and values above 1.0 are highlights. The renderer is built with
+  `OutputEncoding::Scrgb` (`GlassRenderer::new_with_encodings`): the half-res blur
+  chain textures become `R16G16B16A16_FLOAT` linear (so the blur passes do not
+  clip or gamma-encode), and `GlassPS` writes linear light unscaled
+  (`P6.w = 1.0` in `GlassParams`, set by the renderer; negatives from saturation
+  overshoot are clamped to 0). The captured scRGB mirror values (desktop
+  duplication scRGB uses the same SDR-white = 1.0 reference) pass through blur
+  and refraction to the compositor unclipped. `HdrOutput::Off` keeps the 8-bit
+  sRGB swap chain (clips at 1.0). On recovery the policy is re-evaluated; if the
+  HDR state changed the overlay swap chain is rebuilt. Verified without an HDR
+  display by `crates/glass-d3d11/tests/hdr_output.rs`: highlights (red 4.0,
+  green 2.0 scRGB) survive both the blur chain and the FP16 swap chain back
+  buffer (red > 2.0, alpha 1.0); the SDR path is unchanged; `--hdr-output force`
+  on the SDR dev machine renders and presents, and its screenshot (converted
+  linear→sRGB in the library) looks identical to the SDR path. What is **not**
+  done/verified: an HDR display was not available, so the final brightness of
+  highlights (HDR10 output metadata / SDR white level scaling by DWM) is
+  unverified; in-app scenes remain SDR.
+
+## Diagnostics
+
+| flag | effect |
+|---|---|
+| `--seconds N` | run time |
+| `--output INDEX` | which DXGI output to duplicate (or which monitor WGC captures) |
+| `--list-outputs` | print every output (rect, primary, DPI, bits per color, HDR, color space) and exit |
+| `--scale F` | panel/material scale factor (physical px per 96-dpi DIP); default = host output DPI / 96 |
+| `--wgc` | use the Windows Graphics Capture monitor source instead of Desktop Duplication (requires exclusion; no echo filter) |
+| `--wgc-window TITLE` | use Windows Graphics Capture on the first visible top-level window whose title contains TITLE (own process excluded); implies WGC |
+| `--hdr-output auto\|off\|force` | HDR composition policy: `auto` (default) FP16 scRGB swap chain when the captured output is HDR, `off` always 8-bit sRGB, `force` always FP16 scRGB (for testing on SDR displays) |
+| `--stats` | print per-frame timing percentiles on exit: CPU after-acquire→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
+| `--no-exclude` | do not set `WDA_EXCLUDEFROMCAPTURE` (window visible in screenshots) |
+| `--click-through` | add `WS_EX_TRANSPARENT` so clicks pass to windows below |
+| `--shot PATH` | read the swap chain back buffer to PNG once (alpha over checkerboard); FP16 HDR back buffers are read as scRGB and converted to SDR sRGB for the PNG |
+| `--dump-mirror PATH` | read the desktop mirror to PNG once |
+| `--trace N` | print dirty/move rect counts of the first N changed frames |
+| `--no-render` | capture loop only, for measuring capture overhead |
+| `--simulate-lost-after SECONDS` | drop the duplication once to exercise recovery |
+
+`inapp-demo` (same crate) exercises the in-app path: it renders an animated
+procedural scene into an offscreen texture, blits it to the window, and draws a
+420x280 panel and a 240x92 pill with `GlassControl`. Flags: `--seconds N`,
+`--shot PATH`, `--clear` (lighter material), `--stats` (GPU pass times: scene
+blit, merged-ROI blur, glass for both items).
+
+## In-app control path (`glass-d3d11::app::GlassControl`)
+
+- `GlassControl::new(device, scene_w, scene_h)` builds a `GlassRenderer` and a
+  premultiplied-alpha blend state (`ONE, INV_SRC_ALPHA`). Both scene and output
+  are 8-bit sRGB. `GlassControl::with_encodings(device, w, h, scene, output)`
+  chooses `BackdropEncoding` (`Srgb` / `Linear`) and `OutputEncoding`
+  (`Srgb` / `Scrgb`) when the app renders into an FP16 linear scRGB target.
+- Per frame: render the scene into an offscreen `RENDER_TARGET | SHADER_RESOURCE`
+  texture, `blit_scene(context, &scene_srv, &target_rtv, (w, h))`, then
+  `draw(context, &scene_srv, &target_rtv, (w, h), rect, &material)` (or
+  `blur_scene` once + `draw_glass` whenever the glass moves over a static scene).
+- `blur_scene` unbinds render targets before sampling the scene, so the scene may
+  be the texture the caller just drew into; it blurs only the padded ROI around
+  `rect` at half resolution.
+- `rect` is a `RoundedRect` in scene pixels (`RoundedRect::from_rect(x, y, w, h, r)`).
+- Target and scene texture must have the same size; the shader passes the scene
+  origin `(0, 0)` and the scene size as uniforms. No capture, no desktop, no extra
+  frame of latency.
+- Batch API for many controls in one frame: `GlassItem::new(rect, &material)`
+  pairs a shape with its material; `blur_items(context, scene_srv, blur_px, &items)`
+  computes the padded ROI of every item, merges ROIs that overlap or touch
+  (transitively) and runs one blur pass over each merged ROI; `draw_items(...)`
+  draws each item in painter's order under one blend-state binding;
+  `draw_batch(...)` = `blur_items` + `draw_items`. Example: two controls at
+  190,130 420×280 and 600,370 240×92 merge into one padded ROI, so the blur chain
+  runs 3 passes instead of 6 (verified in `inapp-demo`).
+- `merge_rois` is covered by 3 unit tests (disjoint, overlapping/touching,
+  transitive).
+
+## Future backends
+
+- **wgpu**: generic backend for cross-platform and for apps already on wgpu.
+  It needs a full-screen pass with an externally provided texture; on Windows
+  it will most likely sit on D3D12, so D3D11↔wgpu texture sharing (keyed mutex
+  or shared handle) has to be prototyped and measured first.
+- **D3D12**: only if wgpu or a customer needs explicit control. Not planned
+  before the public API is stable.

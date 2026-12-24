@@ -1,0 +1,18 @@
+/target
+/out
+
+# Build artifacts created when CARGO_TARGET_DIR is not set (keep the repo on a
+# drive that can host proc-macro builds; see docs/performance.md).
+**/target/
+
+# Editor / OS noise
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+
+# Logs and scratch output
+*.log
+*.stderr.txt
+*.stdout.txt

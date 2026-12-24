@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = ["crates/glass-core", "crates/glass-d3d11", "crates/glass-backdrop", "crates/glass-overlay"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/et4f/liquid-glass"
+readme = "README.md"
+keywords = ["liquid-glass", "windows", "direct3d11", "directcomposition", "backdrop"]
+categories = ["gui", "graphics", "rendering", "os::windows-apis"]
+
+[workspace.dependencies]
+glass-core = { path = "crates/glass-core" }
+glass-d3d11 = { path = "crates/glass-d3d11" }
+glass-backdrop = { path = "crates/glass-backdrop" }
+windows = { version = "0.101", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics",
+    "Win32_System_WinRT_Graphics_Capture",
+] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
