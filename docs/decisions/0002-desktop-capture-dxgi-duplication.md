@@ -37,6 +37,12 @@ capture loop region-aware:
    Identical → `Frame::Echo`, nothing copied, caller does nothing — the loop is
    broken. Different → a real change underneath the overlay; the rects are copied
    like any other and the frame is `Frame::Changed`.
+   With `set_verify_all_changes(true)` ordinary dirty rects are verified the same
+   way: a rect that comes from *another* capture-excluded window (a second glass
+   overlay, protected content) has the same pixels as the mirror and is dropped
+   instead of being copied and triggering a redraw. Frames with candidate rects
+   pay one compute dispatch for the group plus one 4-byte read-back (one for
+   ordinary rects, one for ignored rects).
    Verification is off by default and stays off with `--no-exclude`: the
    overlay's own pixels are then in the duplicated surface, so every present
    would look like a difference and redraw forever.
@@ -52,6 +58,14 @@ capture loop region-aware:
   rects skipped — echo tiles are filtered while real content still flows.
 - `--no-render` (capture loop only) on the same busy desktop: ~116 fps of genuine
   desktop changes, proving the remaining rate is real content, not our loop.
+- Two overlapping overlays on one output (two processes, 1928×1168 windows at
+  200 %, both excluded), 4 s: static pair changed 25/23 frames, rendered 14/23,
+  CPU 0.05 s each — before `set_verify_all_changes` the static pair rendered
+  130/113 frames (~35-40 fps each) because each overlay's present dirtied its
+  window in the other's duplication stream. Only A moving: A 60.1 fps (241 frames
+  in 4 s), B 35 renders (only real desktop changes), B CPU 0.08 s. Both moving:
+  60.1 / 60.2 fps (302 frames in 5 s each), mean present interval 16.6 ms, CPU
+  0.25-0.42 s per 4 s, ~90 MB each, GPU 3D engine 8-10 % total for the pair.
 - Real change under the overlay (a 400×300 window inside the overlay rect
   repainting red/lime every 100 ms), 3 s: 34 changed frames, 34 rendered,
   32 echo frames confirmed. Before verification: 1 changed / 1 rendered, the

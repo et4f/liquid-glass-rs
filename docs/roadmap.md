@@ -102,7 +102,8 @@ Status as of 2026-12-23.
       (interval between rendered frames) P50/P95/P99; release-build numbers and
       memory footprint recorded in `performance.md`. Still open: paced
       present→present at a fixed refresh rate independent of desktop content
-      changes (currently frames are only presented when the backdrop changes).
+      changes (currently frames are only presented when the backdrop changes or
+      `move_panel_to` moves the panel).
 - [x] In-app control entry point: `GlassControl` (glass over the application's own
       scene texture, premultiplied blend, ROI blur) + `inapp-demo` binary.
 - [x] `GlassControl` batch API: `GlassItem`, `blur_items`, `draw_items`,
@@ -114,12 +115,20 @@ Status as of 2026-12-23.
       wgc_hwnd}`, `Config` (material, `PanelSpec`, scale, exclusion, click-through,
       `HdrOutput`), `pump`/`run`/`run_for`, `Step`/`StepKind`, opt-in `Stats`
       (`enable_stats`, `stats_report`), `request_screenshot`/`take_screenshot`,
-      `mirror_rgba8`, `info()`, `simulate_capture_loss`; recovery (including HDR
-      swap chain rebuild) moves into the library. The `liquidglass-overlay` binary is now
+      `mirror_rgba8`, `info()`, `simulate_capture_loss`, `move_panel_to`;
+      recovery (including HDR swap chain rebuild) moves into the library. The `liquidglass-overlay` binary is now
       a thin CLI demo over it; `one_liner` example; 4 library unit tests. API
       reviewed for 0.1.0 (`docs/api-review.md`); several `GlassOverlay` instances
       (one per output) running concurrently was verified on two outputs; a
       host-owned vsync/paced present is still open.
+- [x] Overlapping overlays on one output: two `GlassOverlay` processes whose
+      panels overlap by most of their area; content verification of ordinary
+      dirty rects (`set_verify_all_changes`) stops them from waking each other
+      (static pair idle apart from real desktop changes); one or both moving at a
+      16 ms tick keep ~60 fps each on the Intel Arc iGPU with ~90 MB working set
+      each and 8-10 % GPU 3D-engine utilization for the pair
+      (`docs/performance.md`). Verified semantics: each glass refracts the desktop
+      beneath both panels; the upper glass occludes the lower one in the overlap.
 
 ## Milestone 3 — SDK
 

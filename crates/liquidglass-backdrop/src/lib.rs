@@ -164,6 +164,8 @@ pub struct DesktopCapture {
     hdr: bool,
     /// Compare ignored rectangles against the mirror before calling a frame an echo.
     verify_ignored: bool,
+    /// Compare ordinary dirty/move rects against the mirror before accepting them.
+    verify_all: bool,
     /// Lazily created compute pass used by `verify_ignored`.
     verifier: Option<EchoVerifier>,
 }
@@ -244,6 +246,7 @@ impl DesktopCapture {
                 last_present_time: 0,
                 hdr,
                 verify_ignored: false,
+                verify_all: false,
                 verifier: None,
             })
         }
@@ -306,7 +309,36 @@ impl DesktopCapture {
     /// silently falls back to the rectangle-only filter.
     pub fn set_verify_ignored_changes(&mut self, enabled: bool) {
         self.verify_ignored = enabled;
-        if !enabled {
+        if !enabled && !self.verify_all {
+            self.verifier = None;
+        }
+    }
+
+    /// Verify every changed rectangle against the mirror before accepting it as a
+    /// change. Default: `false`.
+    ///
+    /// Only enable this when the overlay is hidden from capture: the duplicated
+    /// surface then omits every capture-excluded window, while the compositor still
+    /// reports those windows' rectangles as dirty. That includes a *second*
+    /// glass overlay of this library on the same output: presenting it dirties its
+    /// window rectangle in every other client's duplication stream even though the
+    /// captured pixels did not change. Without verification such a frame is
+    /// reported as [`Frame::Changed`] with the other overlay's rectangle, which
+    /// triggers a blur and a redraw and lets two overlapping overlays wake each
+    /// other forever.
+    ///
+    /// With verification on, the candidate rectangles are compared bit for bit
+    /// against the mirror (one compute dispatch for all of them, one 4-byte
+    /// read-back) and the frame is reported as [`Frame::Echo`] when nothing
+    /// differs; rectangles are copied only when at least one pixel differs. If the
+    /// verification pass is unavailable (no compute support, shader error) the
+    /// capture falls back to accepting every rectangle, i.e. the old behaviour.
+    ///
+    /// Like [`set_verify_ignored_changes`](Self::set_verify_ignored_changes) this
+    /// must stay off when the overlay is itself part of the captured image.
+    pub fn set_verify_all_changes(&mut self, enabled: bool) {
+        self.verify_all = enabled;
+        if !enabled && !self.verify_ignored {
             self.verifier = None;
         }
     }
@@ -396,8 +428,10 @@ impl DesktopCapture {
         let mut changed = false;
         let mut copied = std::mem::take(&mut self.copied);
         copied.clear();
-        // Clipped rects that fell entirely inside `ignore`, held back until the frame is done.
+        // Clipped rects that fell entirely inside `ignore` are held back; rects outside
+        // it are candidates for copying (and for verification when `verify_all` is on).
         let mut ignored: Vec<RECT> = Vec::new();
+        let mut outside: Vec<RECT> = Vec::new();
         let move_dests = moves.iter().map(|m| m.DestinationRect);
         for rect in move_dests.chain(dirty.iter().copied()) {
             let clipped = RECT {
@@ -416,32 +450,59 @@ impl DesktopCapture {
                     && clipped.bottom <= ig.bottom
             }) {
                 ignored.push(clipped);
-                continue;
+            } else {
+                outside.push(clipped);
             }
-            self.copy_rect(&source, clipped);
-            copied.push(clipped);
-            changed = true;
         }
         self.moves = moves;
         self.dirty = dirty;
-        if ignored.is_empty() {
-            self.copied = copied;
-            return Ok(if changed { Frame::Changed } else { Frame::Idle });
-        }
-        // Everything in this frame landed inside the ignore set. That is either our own
-        // presentation echoed back, or a real change below the overlay. When the overlay
-        // is excluded from capture the duplicated surface holds the real desktop below
-        // it, so comparing pixels tells the two apart.
-        let real_change = self.verify_ignored && self.ignored_changed(&source, &ignored);
-        if real_change {
-            for rect in ignored {
-                self.copy_rect(&source, rect);
-                copied.push(rect);
-            }
-            changed = true;
+
+        let need_verify = (self.verify_all && !outside.is_empty())
+            || (self.verify_ignored && !ignored.is_empty());
+        let src_srv = if need_verify {
+            self.source_srv(&source)
         } else {
-            self.skipped_rects = self.skipped_rects.wrapping_add(ignored.len() as u32);
+            None
+        };
+
+        if !outside.is_empty() {
+            // With the overlay excluded from capture, dirty rects can also come from
+            // other capture-excluded windows (another glass overlay, protected content)
+            // whose pixels never change in the duplicated surface. Verify the pixels
+            // so those frames do not trigger redraws; if verification is unavailable
+            // fall back to accepting the rects.
+            let keep = if self.verify_all {
+                !matches!(self.rects_differ(src_srv.as_ref(), &outside), Some(false))
+            } else {
+                true
+            };
+            if keep {
+                for rect in outside {
+                    self.copy_rect(&source, rect);
+                    copied.push(rect);
+                }
+                changed = true;
+            }
         }
+
+        if !ignored.is_empty() {
+            // Everything here lies inside the ignore set: either our own presentation
+            // echoed back, or a real change below the overlay. When the overlay is
+            // excluded from capture the duplicated surface holds the real desktop below
+            // it, so comparing pixels tells the two apart.
+            let real_change = self.verify_ignored
+                && matches!(self.rects_differ(src_srv.as_ref(), &ignored), Some(true));
+            if real_change {
+                for rect in ignored {
+                    self.copy_rect(&source, rect);
+                    copied.push(rect);
+                }
+                changed = true;
+            } else {
+                self.skipped_rects = self.skipped_rects.wrapping_add(ignored.len() as u32);
+            }
+        }
+
         self.copied = copied;
         Ok(if changed { Frame::Changed } else { Frame::Echo })
     }
@@ -470,10 +531,26 @@ impl DesktopCapture {
         }
     }
 
-    /// Compare `rects` of `source` against the mirror. Returns `true` when at least one
-    /// pixel differs (bit-exact comparison), `false` when they are identical or when the
-    /// verification pass is unavailable (the caller then keeps the old echo behaviour).
-    fn ignored_changed(&mut self, source: &ID3D11Texture2D, rects: &[RECT]) -> bool {
+    /// Shader resource view of the frame's duplicated surface, for verification.
+    fn source_srv(&self, source: &ID3D11Texture2D) -> Option<ID3D11ShaderResourceView> {
+        let mut srv: Option<ID3D11ShaderResourceView> = None;
+        unsafe {
+            self.device
+                .CreateShaderResourceView(source, None, Some(&mut srv))
+        }
+        .ok()?;
+        srv
+    }
+
+    /// Compare `rects` of `source` against the mirror. `Some(true)` when at least one
+    /// pixel differs, `Some(false)` when they are identical, `None` when verification is
+    /// unavailable (the caller then keeps the old rectangle-only behaviour).
+    fn rects_differ(
+        &mut self,
+        src_srv: Option<&ID3D11ShaderResourceView>,
+        rects: &[RECT],
+    ) -> Option<bool> {
+        let src_srv = src_srv?;
         if self.verifier.is_none() {
             match EchoVerifier::new(&self.device) {
                 Ok(v) => self.verifier = Some(v),
@@ -481,28 +558,15 @@ impl DesktopCapture {
                     // No compute support (or shader compile failure): stay on the
                     // rectangle-only filter rather than failing frames.
                     self.verify_ignored = false;
-                    return false;
+                    self.verify_all = false;
+                    return None;
                 }
             }
         }
-        let mut src_srv: Option<ID3D11ShaderResourceView> = None;
-        if unsafe {
-            self.device
-                .CreateShaderResourceView(source, None, Some(&mut src_srv))
-        }
-        .is_err()
-        {
-            return false;
-        }
-        let Some(src_srv) = src_srv else {
-            return false;
-        };
-        let Some(verifier) = self.verifier.as_ref() else {
-            return false;
-        };
+        let verifier = self.verifier.as_ref()?;
         verifier
-            .any_difference(&self.context, &src_srv, &self.srv, rects)
-            .unwrap_or(false)
+            .any_difference(&self.context, src_srv, &self.srv, rects)
+            .ok()
     }
 
     /// Fill `self.dirty` with the frame's dirty rects. Returns false when the OS gave no usable list.

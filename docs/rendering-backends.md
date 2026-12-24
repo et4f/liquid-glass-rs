@@ -109,18 +109,22 @@ one step of the loop below and returns a `Step` (kind, changed flag, timings);
 1. `AcquireNextFrame(timeout)` on the duplication object.
 2. `LastPresentTime == 0` → pointer-only frame, release and skip.
 3. Read dirty rects (`GetFrameDirtyRects`) and move rects (`GetFrameMoveRects`).
-4. Process move destinations, then dirty rects: clamp to the output, hold back
-   any rect fully inside the ignore set (overlay window box + hardware cursor
-   box), copy the rest with `CopySubresourceRegion`.
-5. If nothing was copied and some rects were held back: when content
-   verification is on (`set_verify_ignored_changes(true)`, i.e.
-   `exclude_from_capture` is on) a compute pass compares the held-back rects of
-   the duplicated surface with the mirror bit for bit. Identical → `Frame::Echo`
-   (own presentation echoed back) → skip. Any differing pixel → real change
-   underneath the overlay: copy those rects and report `Frame::Changed`.
-   With verification off, held-back rects are simply skipped as before.
-   If at least one rect was copied → `Frame::Changed`; the caller tests whether
-   any copied rect intersects the glass ROI and only then re-blurs and redraws.
+4. Process move destinations, then dirty rects: clamp to the output, split into
+   rects fully inside the ignore set (overlay window box + hardware cursor box)
+   and ordinary rects.
+5. Content verification (`exclude_from_capture` is on) compares each group of
+   rects of the duplicated surface with the mirror bit for bit in one compute
+   pass (one 4-byte read-back per group):
+   - ordinary rects: identical → dropped (a capture-excluded window such as a
+     second glass overlay was repainted; no captured pixel changed). Differing →
+     copied with `CopySubresourceRegion` and reported as `Frame::Changed`.
+   - held-back rects: identical → `Frame::Echo` (own presentation echoed back) →
+     skip. Any differing pixel → real change underneath the overlay: copy those
+     rects and report `Frame::Changed`.
+   With verification off (`--no-exclude`), ordinary rects are copied and
+   held-back rects are simply skipped as before.
+   The caller tests whether any copied rect intersects the glass ROI and only
+   then re-blurs and redraws.
 6. `DXGI_ERROR_ACCESS_LOST` is reported by `is_access_lost`. `GlassOverlay`
    drops the old capture, retries opening the source every 250 ms (pumping window
    messages) until the run deadline (`run_for`) or the window quits, recreates the
@@ -178,6 +182,14 @@ its box never need a copy.
 ### Multi-monitor, DPI, HDR
 
 - The demo is per-monitor DPI aware v2 and works in physical pixels.
+- Two overlays on the same output: each excludes itself from capture, so each
+  mirror holds the real desktop beneath the whole stack; in the overlap the upper
+  glass window occludes the lower one, and the upper glass does not refract the
+  lower glass. Presenting one overlay dirties its window rect in the other's
+  duplication stream; content verification (step 5) compares those pixels and
+  drops them, so a static overlay is not woken by a moving sibling, and a moving
+  overlay does not redraw the static one. One or both moving at a 16 ms tick keep
+  ~60 fps each (measurements in `docs/performance.md`).
 - `liquidglass_backdrop::list_outputs(&device.device)` enumerates the adapter's
   outputs (`EnumOutputs` order) with index, GDI name, desktop rect, primary flag,
   effective DPI (`GetDpiForMonitor(MDT_EFFECTIVE_DPI)`), `BitsPerColor`, HDR flag

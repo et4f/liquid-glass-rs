@@ -404,6 +404,10 @@ impl CapturedSource {
                 // the real desktop below it: compare ignored rects instead of dropping
                 // changes underneath the overlay.
                 capture.set_verify_ignored_changes(verify_ignored);
+                // Other capture-excluded windows (a second glass overlay) also show
+                // up as dirty rects without changing any captured pixel; verify
+                // those too so overlapping overlays do not redraw each other.
+                capture.set_verify_all_changes(verify_ignored);
                 Ok(Self::Dxgi(capture))
             }
             Source::WgcMonitor { output } => Ok(Self::Wgc(WgcCapture::new(
@@ -603,6 +607,20 @@ fn compute_layout(
     cap_w: u32,
     cap_h: u32,
 ) -> Layout {
+    compute_layout_at(base, panel, scale, out, cap_w, cap_h, None)
+}
+
+/// Like [`compute_layout`], but `pos` pins the window's top-left corner in desktop
+/// physical pixels instead of centring it on the output.
+fn compute_layout_at(
+    base: &Material,
+    panel: &PanelSpec,
+    scale: f32,
+    out: RECT,
+    cap_w: u32,
+    cap_h: u32,
+    pos: Option<(i32, i32)>,
+) -> Layout {
     let material = base.scaled(scale);
     let glass_w = (panel.width * scale).round() as i32;
     let glass_h = (panel.height * scale).round() as i32;
@@ -611,8 +629,12 @@ fn compute_layout(
     let margin = (material.shadow_blur * 2.5 + material.shadow_offset[1].abs()).ceil() as i32 + 2;
     let win_w = glass_w + 2 * margin;
     let win_h = glass_h + 2 * margin;
-    let x = out.left + ((out.right - out.left) - win_w) / 2;
-    let y = out.top + ((out.bottom - out.top) - win_h) / 2;
+    let (x, y) = pos.unwrap_or_else(|| {
+        (
+            out.left + ((out.right - out.left) - win_w) / 2,
+            out.top + ((out.bottom - out.top) - win_h) / 2,
+        )
+    });
 
     let shape = RoundedRect {
         cx: win_w as f32 / 2.0,
@@ -735,8 +757,14 @@ pub struct GlassOverlay {
     /// (backdrop encoding, output encoding) the renderer and overlay were built for.
     encodings: (BackdropEncoding, OutputEncoding),
     layout: Layout,
+    /// Window top-left (desktop physical px) when pinned by [`GlassOverlay::move_panel_to`];
+    /// `None` = centred on the captured output.
+    panel_pos: Option<(i32, i32)>,
     ignore: Vec<RECT>,
     need_render: bool,
+    /// The blur ROI and glass parameters moved (`move_panel_to`) since the last blur;
+    /// the blur chain is re-run just before the next draw.
+    need_blur: bool,
     first_present_done: bool,
     render_enabled: bool,
     frames_changed: u32,
@@ -838,8 +866,10 @@ impl GlassOverlay {
             capture_size,
             encodings: encs,
             layout,
+            panel_pos: None,
             ignore: Vec::with_capacity(2),
             need_render: false,
+            need_blur: false,
             first_present_done: false,
             render_enabled: true,
             frames_changed: 0,
@@ -939,6 +969,7 @@ impl GlassOverlay {
                             if let Some(t) = self.gpu.as_mut() {
                                 t.mark(&self.device.context); // t1: end of blur
                             }
+                            self.need_blur = false;
                             self.need_render = true;
                         }
                     }
@@ -959,6 +990,29 @@ impl GlassOverlay {
         if (self.need_render || !self.first_present_done) && self.render_enabled {
             // Only redraw when we have a backdrop; an initial empty frame stays transparent.
             if self.frames_changed > 0 {
+                if self.need_blur {
+                    // A moved panel (`move_panel_to`): re-blur at the new ROI now, so blur
+                    // and glass are submitted together and timed like any other frame.
+                    if let Some(source) = self.source.as_ref() {
+                        self.t_after_acquire = Instant::now();
+                        // No captured frame triggered this draw, so there is no capture
+                        // timestamp to measure end-to-end latency from.
+                        self.frame_qpc = 0;
+                        if let Some(t) = self.gpu.as_mut() {
+                            t.begin(&self.device.context);
+                            t.mark(&self.device.context); // t0: start of the blur chain
+                        }
+                        let srv = source.srv().clone();
+                        let blur = self.layout.blur;
+                        let roi = self.layout.roi;
+                        self.renderer
+                            .update_blur_roi(&self.device.context, &srv, blur, roi);
+                        if let Some(t) = self.gpu.as_mut() {
+                            t.mark(&self.device.context); // t1: end of blur
+                        }
+                    }
+                    self.need_blur = false;
+                }
                 let (sw, sh) = self.overlay.size();
                 let rtv = self.overlay.rtv()?;
                 self.renderer
@@ -1056,13 +1110,14 @@ impl GlassOverlay {
                         self.encodings = encs;
                     }
                     self.hdr_out = hdr_out;
-                    self.layout = compute_layout(
+                    self.layout = compute_layout_at(
                         &self.material,
                         &self.panel,
                         self.scale,
                         out,
                         new_size.0,
                         new_size.1,
+                        self.panel_pos,
                     );
                     if self.overlay.is_hdr() != hdr_out {
                         // HDR state changed: rebuild the composition swap chain.
@@ -1097,6 +1152,43 @@ impl GlassOverlay {
     /// (same path as a real capture loss). Useful for testing recovery.
     pub fn simulate_capture_loss(&mut self) {
         self.force_lost = true;
+    }
+
+    /// Move the overlay window so its top-left corner sits at `(x, y)` in desktop
+    /// physical pixels. The panel keeps its size and shadow margin; the blur ROI,
+    /// shader origin and echo-filter rectangle follow the window and the panel is
+    /// redrawn immediately (the next [`pump`](Self::pump) presents it).
+    ///
+    /// Pass the window top-left, not the glass panel corner: the window includes
+    /// the shadow margin around the panel (see [`GlassOverlay::info`]). The position
+    /// is remembered across capture recovery (for example a display mode change),
+    /// which otherwise re-centres the panel on the output. Moving to the current
+    /// position is a no-op (no redraw).
+    pub fn move_panel_to(&mut self, x: i32, y: i32) -> windows::core::Result<()> {
+        if self.panel_pos == Some((x, y)) {
+            return Ok(());
+        }
+        let Some(source) = self.source.as_ref() else {
+            return Err(Error::from(E_FAIL));
+        };
+        let out = source.output_rect();
+        let layout = compute_layout_at(
+            &self.material,
+            &self.panel,
+            self.scale,
+            out,
+            self.capture_size.0,
+            self.capture_size.1,
+            Some((x, y)),
+        );
+        self.overlay.move_to(layout.x, layout.y);
+        self.layout = layout;
+        self.panel_pos = Some((x, y));
+        // The blur chain is re-run for the new ROI right before the next draw (see
+        // `pump`), so it lands in the same GPU submission burst as the glass pass.
+        self.need_blur = true;
+        self.need_render = true;
+        Ok(())
     }
 
     /// Enable per-frame timing statistics (CPU draw/present, capture latency,
@@ -1337,6 +1429,36 @@ mod tests {
         // Zero alpha must not produce NaN or non-zero colour.
         let (_, _, out) = scrgb_to_sdr_rgba8(1, 1, &[0.0, 0.0, 0.0, 0.0]);
         assert_eq!(out, vec![0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn layout_center_and_pinned_position() {
+        let material = Material::regular();
+        let panel = PanelSpec::default();
+        let out = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1600,
+        };
+        let centred = compute_layout(&material, &panel, 1.0, out, 2560, 1600);
+        assert_eq!(centred.x, (2560 - centred.win_w) / 2);
+        assert_eq!(centred.overlay_rect.left, centred.x);
+        let pinned = compute_layout_at(&material, &panel, 1.0, out, 2560, 1600, Some((100, 80)));
+        assert_eq!((pinned.x, pinned.y), (100, 80));
+        assert_eq!(pinned.overlay_rect.left, 100);
+        assert_eq!(pinned.overlay_rect.right, 100 + pinned.win_w);
+        // On a secondary output the origin is stored relative to the output for the shader.
+        let out2 = RECT {
+            left: 2560,
+            top: -706,
+            right: 5120,
+            bottom: 734,
+        };
+        let pinned2 =
+            compute_layout_at(&material, &panel, 1.0, out2, 2560, 1440, Some((3000, -500)));
+        assert_eq!(pinned2.overlay_rect.left, 3000 - 2560);
+        assert_eq!(pinned2.overlay_rect.top, -500 + 706);
     }
 
     #[test]

@@ -243,9 +243,55 @@ these runs.
   recoveries; neither overlay appeared in the other's capture (each captures
   only its own output, and both are excluded from capture).
 
+## Two overlapping overlays (one output)
+
+Two processes, each a default `GlassOverlay` on output 0 (DXGI Desktop
+Duplication, 2560×1600 at 200 %, both excluded from capture): panel 1720×960 px
+in a 1928×1168 window, initial positions overlapping by most of the panel
+(A at 150,150; B at 520,330; desktop physical pixels). Release build, same
+Intel Arc iGPU. `frames_changed / frames_echo / frames_rendered`, CPU =
+`TotalProcessorTime` delta. The desktop was in light interactive use during the
+runs (browser/chat repainting in the background), so a static overlay still has
+a handful of real changes.
+
+| Scenario | A changed / echo / rendered | B changed / echo / rendered | A CPU | B CPU |
+|---|---|---|---|---|
+| Static, both overlapping (3.5-4 s) | 25 / 25 / 14 | 23 / 25 / 23 | 0.05 s | 0.05 s |
+| Both moving (4 s) | 25 / 183 / 241 | 24 / 188 / 241 | 0.25 s | 0.42 s |
+| Only A moving (3.1 s window) | 241 rendered (60.1 fps) | 35 rendered | 0.41 s | 0.08 s |
+
+Both moving over 5 s: 302 rendered each (~60.1 fps), mean present interval
+16.60 ms (A) / 16.64 ms (B), p50 19.6 ms, p95 27.5 ms; capture→present for
+frames caused by a captured change: p50 13.0 ms, p95 22.5 ms; CPU `draw` p50
+0.02 ms. GPU 3D-engine utilization (`GPU Engine(*) Utilization Percentage`,
+`engtype_3D`, all processes summed) sampled 8–10.1 % for the pair. Working set
+~88–90 MB per process.
+
+Before `set_verify_all_changes`, the static pair rendered 130 (A) and 113 (B)
+frames in 3.5 s (~35-40 fps each): each overlay's present dirtied its window in
+the other's duplication stream and was treated as real content. With
+verification those rects are bit-identical to the mirror and dropped; the only
+redraws left come from real desktop changes.
+
+Semantics: each overlay's mirror does not contain either glass window, so both
+glass panels refract the real desktop underneath the stack. In the overlap the
+upper window occludes the lower glass (it is not seen through the upper
+panel); the lower panel stays visible where it is not covered. Glass over
+another app's normal (non-excluded) glass window is not separated: that window
+is part of the captured desktop.
+
+Notes: the GPU timestamp reported by `stats_report` on a moving overlay's
+frames includes the `Present(1)` vsync wait, so blur/glass pass numbers from a
+continuous-motion run are not directly comparable to the single-overlay static
+benchmark above; the present interval (16.6 ms mean, ~60 Hz) is the limiting
+factor. Move-triggered frames have no captured frame timestamp and are excluded
+from the capture→present latency percentile.
+
 ## Not yet measured (open items)
 
 - Paced present→present at a fixed refresh rate independent of desktop changes.
+- Discrete GPU / non-Intel-GPU and real-HDR-display runs of the two-overlay
+  scenario (only Intel Arc iGPU with two SDR outputs was measured).
 - GPU timestamp query overhead isolated (one disjoint + three timestamp queries
   per frame).
 - A real HDR display configuration (dev machine: two 2560-wide SDR outputs,

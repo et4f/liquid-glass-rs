@@ -59,12 +59,14 @@ desktop (DWM composed) --DXGI Desktop Duplication--> acquired frame + dirty/move
 
 Key rules:
 
-- A frame whose dirty regions all fall inside the ignore set (our overlay window
-  plus the hardware cursor box) is an echo of our own presentation only if those
-  pixels are bit-identical to the mirror (GPU compare, enabled when the overlay is
-  hidden from capture). A real change underneath the overlay — typing, an IME
-  candidate list, an animation — is copied and reaches blur and shader; a
-  confirmed echo is dropped and never reaches either.
+- Dirty regions are accepted only when their pixels differ from the mirror (GPU
+  bit-exact compare, enabled when the overlay is hidden from capture). That holds
+  for the ignore set (our overlay window plus the hardware cursor box): a real
+  change underneath the overlay — typing, an IME candidate list, an animation —
+  is copied and reaches blur and shader, a confirmed echo is dropped. It also
+  holds for ordinary dirty rects: a repaint of another capture-excluded window
+  (a second glass overlay) leaves the captured pixels unchanged and is dropped
+  instead of triggering a redraw.
 - A real change that does not intersect the glass ROI updates the mirror but
   does not trigger a blur or a redraw.
 - Nothing in the per-frame path reads pixels back to the CPU. Readback exists

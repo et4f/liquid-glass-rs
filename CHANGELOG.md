@@ -25,14 +25,17 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   texture.
 - **liquidglass-backdrop**: DXGI Desktop Duplication capture (dirty/move-rect
   copies, echo-frame filter with optional GPU content verification —
-  `DesktopCapture::set_verify_ignored_changes` compares ignored rects bit for
-  bit against the mirror so real changes underneath the overlay are not lost —
+  `DesktopCapture::set_verify_ignored_changes` compares ignored rects and
+  `set_verify_all_changes` ordinary dirty rects bit for bit against the mirror so
+  real changes underneath the overlay are not lost and other capture-excluded
+  windows do not trigger redraws —
   hardware cursor box, output-rect tracking, QPC frame timestamp, HDR float
   mirror), Windows Graphics Capture fallback for monitors and single windows,
   `list_outputs` with per-output rect/DPI/HDR info.
 - **liquidglass-overlay**: one-call `GlassOverlay` API (`Source::{dxgi, wgc_monitor,
-  wgc_window, wgc_hwnd}`, `Config`, `HdrOutput`, `pump`/`run`/`run_for`, `Stats`,
-  screenshots, automatic capture-loss recovery) plus the `liquidglass-overlay` CLI
+  wgc_window, wgc_hwnd}`, `Config`, `HdrOutput`, `pump`/`run`/`run_for`,
+  `move_panel_to` runtime repositioning, `Stats`, screenshots, automatic
+  capture-loss recovery) plus the `liquidglass-overlay` CLI
   demo, `inapp-demo` and `playground` binaries and the `one_liner` example.
 - Docs (`README.md`, `docs/`), tests (unit, GPU, HDR, image regression goldens),
   CI (fmt, clippy, test, msrv, docs, release build), dual MIT OR Apache-2.0
@@ -47,6 +50,15 @@ First public snapshot. Workspace crates: `liquidglass-core`, `liquidglass-d3d11`
   the glass. Enabled automatically for `GlassOverlay` when `exclude_from_capture`
   is on; `--no-exclude` keeps the previous rectangle-only behaviour.
 - Echo filter no longer counts verified real changes as skipped rectangles.
+- Two overlapping overlays no longer redraw each other: presenting one overlay
+  dirties its window rectangle in the other's DXGI duplication stream even though
+  no captured pixel changes. `set_verify_all_changes` (enabled by `GlassOverlay`
+  with exclusion) compares the rects against the mirror and drops pixel-identical
+  frames; a static pair now stays idle instead of rendering ~35-40 fps each.
+- `GlassOverlay::move_panel_to` repositions a panel at runtime; move-triggered
+  frames re-blur at the new ROI together with the glass pass and are timed like
+  any other rendered frame (no capture latency sample, since no captured frame
+  caused them). Moving to the current position is a no-op.
 
 ### Known limitations
 
