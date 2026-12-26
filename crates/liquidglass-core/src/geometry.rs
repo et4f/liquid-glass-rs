@@ -67,7 +67,7 @@ impl RoundedRect {
 
 impl Shape for RoundedRect {
     fn sdf(&self, x: f32, y: f32) -> f32 {
-        let r = self.r.min(self.hw).min(self.hh);
+        let r = self.r.max(0.0).min(self.hw).min(self.hh);
         let qx = (x - self.cx).abs() - self.hw + r;
         let qy = (y - self.cy).abs() - self.hh + r;
         let ox = qx.max(0.0);

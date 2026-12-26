@@ -280,7 +280,7 @@ impl WgcCapture {
     ///
     /// Returns `Frame::Changed` after copying a delivered frame (the full capture was
     /// copied), `Frame::Idle` on timeout, and `Err(DXGI_ERROR_ACCESS_LOST)` when the
-    /// capture session ended (then recreate the capture).
+    /// capture session ended or its content size changed (then recreate the capture).
     pub fn acquire(&mut self, timeout_ms: u32, _ignore: &[RECT]) -> Result<Frame> {
         if self.closed.load(Ordering::Acquire) {
             return Err(Error::from(DXGI_ERROR_ACCESS_LOST));
@@ -314,26 +314,30 @@ impl WgcCapture {
     }
 
     fn copy_frame(&self, frame: &Direct3D11CaptureFrame) -> Result<()> {
+        // The pool texture can retain its old dimensions after the target
+        // resizes. Its contents outside ContentSize are undefined.
+        let size = frame.ContentSize()?;
+        if (size.Width, size.Height) != (self.width as i32, self.height as i32) {
+            return Err(Error::from(DXGI_ERROR_ACCESS_LOST));
+        }
         unsafe {
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
             let texture: ID3D11Texture2D = access.GetInterface()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
-            let w = desc.Width.min(self.width);
-            let h = desc.Height.min(self.height);
-            if w == 0 || h == 0 {
-                return Err(Error::from(E_FAIL));
+            if desc.Width < self.width || desc.Height < self.height {
+                return Err(Error::from(DXGI_ERROR_ACCESS_LOST));
             }
-            if w == self.width && h == self.height {
+            if (desc.Width, desc.Height) == self.size() {
                 self.context.CopyResource(&self.mirror, &texture);
             } else {
                 let bbox = D3D11_BOX {
                     left: 0,
                     top: 0,
                     front: 0,
-                    right: w,
-                    bottom: h,
+                    right: self.width,
+                    bottom: self.height,
                     back: 1,
                 };
                 self.context.CopySubresourceRegion(

@@ -1,4 +1,9 @@
-# 5. Refresh-locked pacing through the swap chain's frame-latency waitable object
+# 5. Refresh-locked pacing on the display's vertical blank (frame-latency waitable as fallback)
+
+> Amended 2026-12-24: the pacing wait moved from the swap chain's frame-latency
+> waitable to the hosted display's vblank, and a window move is now applied in
+> the same composition as the frame rendered for the new position. The original
+> decision text is kept below with the amendments marked.
 
 ## Context
 
@@ -26,6 +31,19 @@ silently never applied and there was no waitable object to wait on.
   latency 1, stores the waitable handle (closed in `Drop`) and exposes
   `is_frame_paced()` / `wait_for_frame(timeout_ms)` (a `WaitForSingleObject` on
   the handle, returning `true` immediately if there is no handle).
+- *(Amended)* In paced mode `pump` first waits for the vertical blank of the
+  display hosting the window: `Overlay::wait_for_vblank()` finds the output
+  whose rectangle contains the window's centre (cached, re-resolved on move) and
+  calls `IDXGIOutput::WaitForVBlank`. Only when no output matches does it fall
+  back to `wait_for_frame(1000)`. Reason: the waitable is tied to the DWM
+  compositor clock, which in a mixed-refresh multi-monitor setup is not the
+  hosted display's refresh rate — on a 60 Hz primary the 100 Hz secondary woke in
+  an uneven 10/20/30 ms pattern and ran at ~60 fps, while vblank waiting gave
+  the primary a steady 16.67 ms and, with the primary at 120 Hz, gave both the
+  120 Hz primary (8.33 ms) and the 100 Hz secondary (10.00 ms) one present per
+  panel refresh. `Overlay::composition_rate()` (DComp `GetFrameStatistics`) is
+  available for diagnostics; the waitable stays as the fallback for setups where
+  no output can be matched.
 - `Pacing` (in `Config::pacing`, default `OnDemand`) selects when the overlay
   renders on the display clock:
   - `OnDemand`: unchanged event-driven presenting.
@@ -43,19 +61,33 @@ silently never applied and there was no waitable object to wait on.
   changed inside the glass or the panel moved, runs the glass pass and presents
   with `Present(1)`. Frames over a still backdrop reuse the cached blur chain
   and only re-run the glass pass.
-- Timings: `Step::wait_ms` / `Stats::wait_ms` record the frame-slot wait;
-  `draw_ms` is measured from the start of the render phase (after the wait);
-  GPU timestamps start after the wait, so they measure the blur/glass passes
-  instead of the vsync wait. On-demand frames keep the previous semantics
-  (capture timestamp → Present return for `capture_latency_ms`, absent on
-  move/paced frames not caused by a captured change).
+- Timings: `Step::wait_ms` / `Stats::wait_ms` record the vblank (or fallback
+  waitable) wait; `draw_ms` is measured from the start of the render phase
+  (after the wait); GPU timestamps start after the wait, so they measure the
+  blur/glass passes instead of the vsync wait. On-demand frames keep the
+  previous semantics (capture timestamp → Present return for
+  `capture_latency_ms`, absent on move/paced frames not caused by a captured
+  change).
+- *(Amended)* `move_panel_to` records the target and updates the layout, but
+  the window itself is moved in `pump` right before `present()`, so the frame
+  drawn for the new position and the window's place on screen change in the
+  same composition. Previously the window jumped first while still showing the
+  previous frame, which made a dragged panel look like it jittered by one step.
+  Echo filtering ignores both the future and the applied window rectangle while
+  a move is pending.
 
 ## Consequences
 
-- Motion is locked to the display refresh: with the panel moving in adaptive
-  mode, 91 frames in 1.5 s (mean interval 16.62 ms); GPU blur p50 1.55 ms +
-  glass p50 0.59 ms; CPU draw 0.04 ms, `Present` call 0.04 ms, the rest of the
-  frame is the frame-slot wait (`wait_ms` mean 13.4 ms).
+- Motion is locked to the display refresh (amended measurements, release
+  build, primary 120 Hz, 2560×1600 @ 200 %): moving `Adaptive` 2.5 s rendered
+  300 frames (120 fps), present gap mean 8.33 ms / p50 8.33 / p95 8.64, GPU blur
+  1.38 ms + glass 0.53 ms, CPU draw 0.09 ms, `Present` call 0.95 ms; on the
+  100 Hz secondary 1.2 s rendered 120 frames (100 fps) at gap mean 10.00 /
+  p50 10.00 / p95 10.05 ms, blur 0.27 ms + glass 0.69 ms. At primary 60 Hz the
+  cadence was a steady 16.67 ms (p50 16.67, p95 16.71). The waitable-era 60 Hz
+  numbers (91 frames in 1.5 s, mean 16.62 ms with a 20/20/10 CPU wait pattern)
+  are kept in `performance.md` for history; the 20/20/10 pattern disappeared
+  with the vblank wait.
 - Static desktop in `RefreshLocked`: 180 frames in 3.0 s (~59.8 fps), GPU glass
   p50 1.11 ms, blur 0 ms (cached), CPU draw 0.02 ms; the blur chain is not
   re-run when nothing behind the glass changed.
@@ -66,17 +98,14 @@ silently never applied and there was no waitable object to wait on.
   machine that is ~1.1 ms GPU and a thread sleeping ~16 ms on the waitable per
   frame. That is why pacing is opt-in / adaptive and the default remains
   on-demand.
-- Cadence: with the dev machine's primary output at 60 Hz (`DwmFlush` steady
-  10 ms) the waitable releases in a 20 / 20 / 10 ms pattern on the CPU side
-  (mean 16.6 ms ≈ 60 fps) while frames still land on consecutive display
-  refreshes. With the primary switched to its 120 Hz mode the cadence is a
-  steady 8.33 ms (240 frames in 2.0 s `RefreshLocked`; 181 frames in 1.5 s
-  moving `Adaptive`; GPU glass ~0.5–1.1 ms mean). The composition cadence
-  follows the primary output: a 100 Hz secondary ran at ~60 fps while the
-  primary was 60 Hz and at 8.33 ms ticks while the primary was 120 Hz.
-  `present_gaps_ms` reports CPU submit ticks, not the display-side interval;
-  scanout on the 100 Hz panel at a 120 Hz compositor cadence was not measured
-  independently.
-- WGC works with the same pacing (waitable is on the swap chain, independent of
+- Cadence (amended): with the vblank wait the CPU-side rhythm follows the
+  hosted display's refresh — 16.67 ms steady on a 60 Hz primary, 8.33 ms on a
+  120 Hz primary and 10.00 ms on a 100 Hz secondary while the primary was
+  120 Hz. With the primary set to 60 Hz the 100 Hz secondary was limited to
+  ~60 fps with uneven 10/20/30 ms gaps and recovered 100 fps after the primary
+  was switched to 120 Hz; the exact compositor interaction behind that limit
+  was not isolated. `present_gaps_ms` reports CPU submit ticks, not the
+  display-side interval; scanout was not measured independently.
+- WGC works with the same pacing (vblank wait and waitable are independent of
   the capture source); after an adaptive fallback WGC returns to its own
   frame-delivery cadence (WGC has no echo/dirty filter).

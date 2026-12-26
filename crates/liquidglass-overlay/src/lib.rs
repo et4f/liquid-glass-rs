@@ -19,8 +19,9 @@
 //!
 //! [`GlassOverlay::with_config`] exposes the material, panel geometry, scale, capture
 //! exclusion, click-through, HDR output policy and frame pacing ([`Pacing`]:
-//! on-demand by default; refresh-locked — one frame per display refresh through the
-//! swap chain's frame-latency waitable object — while the panel moves or the host
+//! on-demand by default; refresh-locked — one frame per display refresh by
+//! waiting for the hosted output's vertical blank, with the swap chain's
+//! frame-latency waitable object as fallback — while the panel moves or the host
 //! animates it). The per-frame work is also
 //! available step by step through [`GlassOverlay::pump`] (for a host-owned message
 //! loop), with opt-in timing statistics ([`GlassOverlay::enable_stats`]) and
@@ -192,9 +193,10 @@ pub enum HdrOutput {
 /// the glass is still, which keeps CPU/GPU occupancy near zero. When the glass
 /// itself is in motion (or the host animates material parameters) the glass should
 /// keep a steady, display-synchronised rhythm instead — that is refresh-locked
-/// pacing: `pump` waits for the swap chain's frame-latency waitable object before
-/// rendering and presents one frame per display refresh (`Present(1)` with maximum
-/// frame latency 1), independent of backdrop changes.
+/// pacing: `pump` waits for the vertical blank of the display hosting the window
+/// (falling back to the swap chain's frame-latency waitable object when no output
+/// matches) before rendering and presents one frame per display refresh
+/// (`Present(1)` with maximum frame latency 1), independent of backdrop changes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pacing {
     /// Draw only when the backdrop changed inside the glass, when the panel moved
@@ -249,16 +251,21 @@ impl PacingState {
     /// one idle window from now. An explicit indefinite `set_paced(true)` is left
     /// alone, and the other modes do not react to movement.
     fn on_move(&mut self, now: Instant) {
-        if self.mode == Pacing::Adaptive && (self.until.is_some() || !self.active) {
-            self.active = true;
-            self.until = Some(now + self.idle);
+        if self.mode == Pacing::Adaptive {
+            self.keep(now, self.idle);
         }
     }
 
     /// Explicit request to keep refresh-locked pacing for at least `duration`.
     fn keep(&mut self, now: Instant, duration: Duration) {
+        if self.active && self.until.is_none() {
+            return; // Already locked indefinitely.
+        }
         self.active = true;
-        self.until = Some(now + duration);
+        // A shorter hold or a drag must not truncate an existing animation.
+        self.until = now
+            .checked_add(duration)
+            .map(|end| self.until.map_or(end, |old| old.max(end)));
     }
 
     /// Explicit on/off; overrides any idle deadline.
@@ -393,11 +400,12 @@ pub struct Step {
     /// True when this tick received a changed backdrop frame (even if the change
     /// did not touch the glass, so nothing was rendered).
     pub changed: bool,
-    /// Time waited for a free swap chain frame slot before rendering (ms): only set
-    /// on refresh-locked paced frames, `None` otherwise.
+    /// Time waited for the hosted display's vertical blank (or the fallback
+    /// frame-latency waitable) before rendering (ms): only set on refresh-locked
+    /// paced frames, `None` otherwise.
     pub wait_ms: Option<f32>,
     /// CPU time from the start of the render phase (after `acquire`, and after the
-    /// frame-slot wait in paced mode) to the end of the draw (ms).
+    /// display-clock wait in paced mode) to the end of the draw (ms).
     pub draw_ms: Option<f32>,
     /// Duration of the `Present` call (ms).
     pub present_ms: Option<f32>,
@@ -422,12 +430,14 @@ impl Step {
 /// ([`GlassOverlay::enable_stats`]); see [`Stats::report`].
 #[derive(Clone, Debug, Default)]
 pub struct Stats {
-    /// Time waited for a free swap chain frame slot before rendering (ms), per
-    /// refresh-locked paced frame. This is the vsync wait: rendering and the GPU
-    /// timestamps only start after it.
+    /// Time waited for the hosted display's vertical blank (or the fallback
+    /// frame-latency waitable) before rendering (ms), per refresh-locked paced
+    /// frame. This is the vsync wait: rendering and the GPU timestamps only start
+    /// after it.
     pub wait_ms: Vec<f32>,
     /// CPU time from the start of the render phase (after `acquire`, and after the
-    /// frame-slot wait in paced mode) to the end of the draw (ms), per rendered frame.
+    /// display-clock wait in paced mode) to the end of the draw (ms), per rendered
+    /// frame.
     pub draw_ms: Vec<f32>,
     /// Duration of the `Present` call (ms), per rendered frame.
     pub present_ms: Vec<f32>,
@@ -755,9 +765,12 @@ fn compute_layout_at(
     let material = base.scaled(scale);
     let glass_w = (panel.width * scale).round() as i32;
     let glass_h = (panel.height * scale).round() as i32;
-    let radius = panel.radius * scale;
+    let radius = (panel.radius * scale)
+        .max(0.0)
+        .min(glass_w.min(glass_h) as f32 * 0.5);
     // Panel size in physical pixels; the window adds room for the shadow.
-    let margin = (material.shadow_blur * 2.5 + material.shadow_offset[1].abs()).ceil() as i32 + 2;
+    let [dx, dy] = material.shadow_offset;
+    let margin = (material.shadow_blur * 2.5 + dx.abs().max(dy.abs())).ceil() as i32 + 2;
     let win_w = glass_w + 2 * margin;
     let win_h = glass_h + 2 * margin;
     let (x, y) = pos.unwrap_or_else(|| {
@@ -928,7 +941,6 @@ pub struct GlassOverlay {
     hdr_output_policy: HdrOutput,
     hdr_out: bool,
     exclude_from_capture: bool,
-    click_through: bool,
     /// Refresh pacing state (mode from [`Config::pacing`], current activity, deadline).
     pacing: PacingState,
     capture_size: (u32, u32),
@@ -955,7 +967,10 @@ pub struct GlassOverlay {
     /// The blur ROI and glass parameters moved (`move_panel_to`) since the last blur;
     /// the blur chain is re-run just before the next draw.
     need_blur: bool,
-    first_present_done: bool,
+    // Lifetime frame counters cannot tell us whether a replacement mirror is ready.
+    backdrop_ready: bool,
+    retry_at: Option<Instant>,
+    capture_rect: RECT,
     render_enabled: bool,
     frames_changed: u32,
     frames_echo: u32,
@@ -1066,7 +1081,6 @@ impl GlassOverlay {
             hdr_output_policy: config.hdr_output,
             hdr_out,
             exclude_from_capture: config.exclude_from_capture,
-            click_through: config.click_through,
             pacing: PacingState::new(config.pacing, config.pacing_idle),
             capture_size,
             encodings: encs,
@@ -1075,9 +1089,11 @@ impl GlassOverlay {
             pending_move: None,
             applied_overlay_rect,
             ignore: Vec::with_capacity(2),
-            need_render: false,
+            need_render: solid.is_some(),
             need_blur: false,
-            first_present_done: false,
+            backdrop_ready: false,
+            retry_at: None,
+            capture_rect: out,
             render_enabled: true,
             frames_changed: 0,
             frames_echo: 0,
@@ -1133,10 +1149,15 @@ impl GlassOverlay {
     /// In the default on-demand pacing this blocks at most about `timeout_ms`
     /// waiting for a backdrop change. In refresh-locked pacing (see [`Pacing`],
     /// [`GlassOverlay::set_paced`], [`GlassOverlay::keep_paced`]) the backdrop
-    /// acquire is non-blocking, `pump` waits for a free swap chain frame slot
-    /// (normally one display refresh) and presents a frame, so calling it in a loop
-    /// yields a vsync-aligned frame rhythm independent of desktop changes; the
+    /// acquire is non-blocking, `pump` waits for the hosted display's vertical
+    /// blank (falling back to the swap chain's frame-latency waitable, normally
+    /// about one display refresh) and presents a frame, so calling it in a loop
+    /// yields a refresh-aligned frame rhythm independent of desktop changes; the
     /// wait is reported in [`Step::wait_ms`].
+    ///
+    /// After capture loss each call attempts to reopen at most once. Between
+    /// attempts (250 ms apart) this returns [`StepKind::Idle`], waiting up to
+    /// `timeout_ms`. A missing window cannot trap the host in a retry loop.
     ///
     /// Use this when the host owns the message loop or needs per-frame control;
     /// [`GlassOverlay::run`] and [`GlassOverlay::run_for`] are loops around it.
@@ -1154,7 +1175,7 @@ impl GlassOverlay {
         // Reset the per-frame capture timestamp; only a frame acquired below sets it.
         self.frame_qpc = 0;
         let mut step = Step::new(StepKind::Idle);
-        let mut lost = std::mem::take(&mut self.force_lost);
+        let mut lost = std::mem::take(&mut self.force_lost) || self.source.is_none();
         if !lost {
             if let Some(source) = self.source.as_mut() {
                 self.ignore.clear();
@@ -1171,7 +1192,10 @@ impl GlassOverlay {
                 // Paced frames wait for the display refresh below, and a pending
                 // move already knows a frame must be drawn, so the backdrop acquire
                 // must not block first.
-                let acquire_timeout = if paced || self.pending_move.is_some() || self.need_render {
+                let drawable = self.backdrop_ready || self.solid.is_some();
+                let acquire_timeout = if self.pending_move.is_some()
+                    || (self.render_enabled && drawable && (paced || self.need_render))
+                {
                     0
                 } else {
                     timeout_ms
@@ -1180,6 +1204,7 @@ impl GlassOverlay {
                     Ok(Frame::Changed) => {
                         step.changed = true;
                         self.frames_changed += 1;
+                        self.backdrop_ready = true;
                         self.t_after_acquire = Instant::now();
                         self.frame_qpc = source.last_present_time();
                         // Only re-blur and redraw when a real change touches the glass backdrop.
@@ -1209,124 +1234,129 @@ impl GlassOverlay {
             }
         }
         if lost {
-            return self.recover(step);
+            return self.recover(timeout_ms);
         }
 
-        if (self.need_render || paced || !self.first_present_done) && self.render_enabled {
-            // Only redraw when we have a backdrop; an initial empty frame stays
-            // transparent. The opaque fallback fills do not sample the backdrop, so
-            // they draw even before the first captured frame.
-            if self.frames_changed > 0 || self.solid.is_some() {
-                if paced {
-                    // Refresh-locked pacing: wait for the vblank of the display the
-                    // window is on (steady one tick per refresh of that display,
-                    // even in mixed-refresh multi-monitor setups where the
-                    // frame-latency waitable wakes unevenly); if no output can be
-                    // matched, fall back to the swap chain's frame-latency waitable.
-                    // The wait stays out of the GPU timestamps and out of `draw_ms`.
-                    let t_wait = Instant::now();
-                    if !self.overlay.wait_for_vblank() {
-                        self.overlay.wait_for_frame(1000);
-                    }
-                    let ms = t_wait.elapsed().as_secs_f32() * 1000.0;
-                    step.wait_ms = Some(ms);
-                    if self.stats_enabled {
-                        self.stats.wait_ms.push(ms);
-                    }
+        // A negotiated DXGI surface can differ from the initial output description.
+        if step.changed {
+            if let Some(hdr) = self.source.as_ref().map(CapturedSource::is_hdr) {
+                if hdr != self.is_hdr_backdrop() {
+                    self.sync_targets(self.capture_size, hdr)?;
+                    self.need_render = true;
+                    self.need_blur = true;
                 }
-                // Render-phase timing starts after the frame-slot wait (and after
-                // acquire for a moved panel / paced frame with a still backdrop).
-                if paced || !step.changed {
-                    self.t_after_acquire = Instant::now();
-                }
-                let (sw, sh) = self.overlay.size();
-                // The blur chain (re)runs only when the backdrop changed inside the
-                // glass or the panel moved; a paced frame over a still backdrop reuses
-                // the cached blur result and only re-runs the glass pass.
-                if let Some(t) = self.gpu.as_mut() {
-                    t.begin(&self.device.context);
-                    t.mark(&self.device.context); // t0: start of the blur chain
-                }
-                if self.need_blur {
-                    // The opaque fallback does not sample the blurred backdrop.
-                    if self.solid.is_none() {
-                        if let Some(source) = self.source.as_ref() {
-                            let srv = source.srv().clone();
-                            let blur = self.layout.blur;
-                            let roi = self.layout.roi;
-                            self.renderer
-                                .update_blur_roi(&self.device.context, &srv, blur, roi);
-                        }
-                    }
-                    self.need_blur = false;
-                }
-                if let Some(t) = self.gpu.as_mut() {
-                    t.mark(&self.device.context); // t1: end of blur
-                }
-                let rtv = self.overlay.rtv()?;
-                self.renderer
-                    .draw_glass(&self.device.context, rtv, sw, sh, &self.layout.params);
-                if self.stats_enabled {
-                    let ms = self.t_after_acquire.elapsed().as_secs_f32() * 1000.0;
-                    self.stats.draw_ms.push(ms);
-                    step.draw_ms = Some(ms);
-                }
-                if let Some(t) = self.gpu.as_mut() {
-                    t.mark(&self.device.context); // t2: end of glass pass
-                    t.end(&self.device.context);
-                }
-                if self.screenshot_requested {
-                    self.screenshot_requested = false;
-                    let shot = self.read_overlay_rgba8().ok();
-                    self.screenshot = shot;
-                }
-                let t_present = Instant::now();
-                // Apply a pending window move in the same composition as the frame
-                // that was just drawn for the new position: the swap chain content
-                // and the window's place on screen change together, so the glass
-                // never shows the previous frame's backdrop at the new location.
-                if let Some((mx, my)) = self.pending_move.take() {
-                    self.overlay.move_to(mx, my);
-                    self.applied_overlay_rect = self.layout.overlay_rect;
-                }
-                if !self.overlay.present() {
-                    return Err(Error::from(E_FAIL));
-                }
-                let present_ms = t_present.elapsed().as_secs_f32() * 1000.0;
-                if self.stats_enabled {
-                    self.stats.present_ms.push(present_ms);
-                    step.present_ms = Some(present_ms);
-                    if let Some(prev) = self.last_present_at {
-                        self.stats
-                            .present_gaps_ms
-                            .push(t_present.duration_since(prev).as_secs_f32() * 1000.0);
-                    }
-                    self.last_present_at = Some(t_present);
-                    if self.frame_qpc > 0 && self.qpf > 0 {
-                        let mut now_qpc = 0i64;
-                        let _ = unsafe { QueryPerformanceCounter(&mut now_qpc) };
-                        let ms =
-                            ((now_qpc - self.frame_qpc) as f64 * 1000.0 / self.qpf as f64) as f32;
-                        self.stats.capture_latency_ms.push(ms);
-                        step.capture_latency_ms = Some(ms);
-                    }
-                    if let Some(t) = self.gpu.as_mut() {
-                        while let Some(iv) = t.collect(&self.device.context) {
-                            // 3 marks (blur start, after blur, after glass) -> 2 intervals.
-                            if iv.len() >= 2 {
-                                self.stats.gpu_blur_ms.push(iv[0]);
-                                self.stats.gpu_glass_ms.push(iv[1]);
-                            }
-                        }
-                    }
-                }
-                self.frames_rendered += 1;
-                self.first_present_done = true;
-                self.need_render = false;
-                step.kind = StepKind::Rendered;
-            } else {
-                std::thread::sleep(Duration::from_millis(4));
             }
+        }
+
+        if (self.need_render || paced)
+            && self.render_enabled
+            && (self.backdrop_ready || self.solid.is_some())
+        {
+            if paced {
+                // Refresh-locked pacing: wait for the vblank of the display the
+                // window is on (steady one tick per refresh of that display,
+                // even in mixed-refresh multi-monitor setups where the
+                // frame-latency waitable wakes unevenly); if no output can be
+                // matched, fall back to the swap chain's frame-latency waitable.
+                // The wait stays out of the GPU timestamps and out of `draw_ms`.
+                let t_wait = Instant::now();
+                if !self.overlay.wait_for_vblank() {
+                    self.overlay.wait_for_frame(1000);
+                }
+                let ms = t_wait.elapsed().as_secs_f32() * 1000.0;
+                step.wait_ms = Some(ms);
+                if self.stats_enabled {
+                    self.stats.wait_ms.push(ms);
+                }
+            }
+            // Render-phase timing starts after the frame-slot wait (and after
+            // acquire for a moved panel / paced frame with a still backdrop).
+            if paced || !step.changed {
+                self.t_after_acquire = Instant::now();
+            }
+            let (sw, sh) = self.overlay.size();
+            // The blur chain (re)runs only when the backdrop changed inside the
+            // glass or the panel moved; a paced frame over a still backdrop reuses
+            // the cached blur result and only re-runs the glass pass.
+            if let Some(t) = self.gpu.as_mut() {
+                t.begin(&self.device.context);
+                t.mark(&self.device.context); // t0: start of the blur chain
+            }
+            if self.need_blur {
+                // The opaque fallback does not sample the blurred backdrop.
+                if self.solid.is_none() {
+                    if let Some(source) = self.source.as_ref() {
+                        let srv = source.srv().clone();
+                        let blur = self.layout.blur;
+                        let roi = self.layout.roi;
+                        self.renderer
+                            .update_blur_roi(&self.device.context, &srv, blur, roi);
+                    }
+                }
+                self.need_blur = false;
+            }
+            if let Some(t) = self.gpu.as_mut() {
+                t.mark(&self.device.context); // t1: end of blur
+            }
+            let rtv = self.overlay.rtv()?;
+            self.renderer
+                .draw_glass(&self.device.context, rtv, sw, sh, &self.layout.params);
+            if self.stats_enabled {
+                let ms = self.t_after_acquire.elapsed().as_secs_f32() * 1000.0;
+                self.stats.draw_ms.push(ms);
+                step.draw_ms = Some(ms);
+            }
+            if let Some(t) = self.gpu.as_mut() {
+                t.mark(&self.device.context); // t2: end of glass pass
+                t.end(&self.device.context);
+            }
+            if self.screenshot_requested {
+                // Diagnostic only: a failed read-back must not abort the frame.
+                self.screenshot_requested = false;
+                self.screenshot = self.read_overlay_rgba8().ok();
+            }
+            let t_present = Instant::now();
+            // Apply a pending window move in the same composition as the frame
+            // that was just drawn for the new position: the swap chain content
+            // and the window's place on screen change together, so the glass
+            // never shows the previous frame's backdrop at the new location.
+            if let Some((mx, my)) = self.pending_move.take() {
+                self.overlay.move_to(mx, my);
+                self.applied_overlay_rect = self.layout.overlay_rect;
+            }
+            if !self.overlay.present() {
+                return Err(Error::from(E_FAIL));
+            }
+            let present_ms = t_present.elapsed().as_secs_f32() * 1000.0;
+            if self.stats_enabled {
+                self.stats.present_ms.push(present_ms);
+                step.present_ms = Some(present_ms);
+                if let Some(prev) = self.last_present_at {
+                    self.stats
+                        .present_gaps_ms
+                        .push(t_present.duration_since(prev).as_secs_f32() * 1000.0);
+                }
+                self.last_present_at = Some(t_present);
+                if self.frame_qpc > 0 && self.qpf > 0 {
+                    let mut now_qpc = 0i64;
+                    let _ = unsafe { QueryPerformanceCounter(&mut now_qpc) };
+                    let ms = ((now_qpc - self.frame_qpc) as f64 * 1000.0 / self.qpf as f64) as f32;
+                    self.stats.capture_latency_ms.push(ms);
+                    step.capture_latency_ms = Some(ms);
+                }
+                if let Some(t) = self.gpu.as_mut() {
+                    while let Some(iv) = t.collect(&self.device.context) {
+                        // 3 marks (blur start, after blur, after glass) -> 2 intervals.
+                        if iv.len() >= 2 {
+                            self.stats.gpu_blur_ms.push(iv[0]);
+                            self.stats.gpu_glass_ms.push(iv[1]);
+                        }
+                    }
+                }
+            }
+            self.frames_rendered += 1;
+            self.need_render = false;
+            step.kind = StepKind::Rendered;
         }
         // No frame was drawn this tick (render disabled, or the capture has not
         // delivered a backdrop yet): still follow the requested position so the
@@ -1337,85 +1367,88 @@ impl GlassOverlay {
         }
         Ok(step)
     }
-    /// Recreate the capture after it was lost. Retries until the run deadline
-    /// (if [`GlassOverlay::run_for`] is active) or `WM_QUIT`, pumping window
-    /// messages in between so the overlay can still be closed.
-    fn recover(&mut self, mut step: Step) -> windows::core::Result<Step> {
-        // Release the old capture before creating a new one.
+    // Keep the texture encoding, renderer and composition target in sync, including
+    // when the first frame corrects an HDR/SDR format reported by the driver.
+    fn sync_targets(&mut self, size: (u32, u32), backdrop_hdr: bool) -> windows::core::Result<()> {
+        let hdr_out = wants_hdr_output(self.hdr_output_policy, backdrop_hdr);
+        let encs = encodings(backdrop_hdr, hdr_out);
+        if size != self.capture_size || encs != self.encodings {
+            self.renderer = GlassRenderer::new_with_encodings(
+                &self.device.device,
+                size.0,
+                size.1,
+                encs.0,
+                encs.1,
+            )?;
+            self.capture_size = size;
+            self.encodings = encs;
+        }
+        if self.overlay.is_hdr() != hdr_out {
+            self.overlay = Overlay::new_with(
+                &self.device.device,
+                self.layout.x,
+                self.layout.y,
+                self.layout.win_w as u32,
+                self.layout.win_h as u32,
+                &OverlayConfig {
+                    exclude_from_capture: self.exclude_from_capture,
+                    hdr: hdr_out,
+                    click_through: self.overlay.is_click_through(),
+                    hit_region: Some(self.layout.hit_region),
+                },
+            )?;
+        }
+        self.hdr_out = hdr_out;
+        Ok(())
+    }
+
+    fn recover(&mut self, timeout_ms: u32) -> windows::core::Result<Step> {
         self.source = None;
-        loop {
-            let (alive, _settings_changed) = pump_messages_tracked();
-            if !alive {
-                step.kind = StepKind::Quit;
-                return Ok(step);
-            }
-            if let Some(deadline) = self.deadline {
-                if Instant::now() >= deadline {
-                    step.kind = StepKind::RecoveryFailed;
-                    return Ok(step);
+        self.backdrop_ready = false;
+        let now = Instant::now();
+        if self.deadline.is_some_and(|end| now >= end) {
+            return Ok(Step::new(StepKind::RecoveryFailed));
+        }
+        if let Some(retry) = self.retry_at {
+            let wake = self.deadline.map_or(retry, |end| end.min(retry));
+            if now < wake {
+                let wait = (wake - now).min(Duration::from_millis(timeout_ms.into()));
+                if !wait.is_zero() {
+                    std::thread::sleep(wait);
                 }
-            }
-            match CapturedSource::open(&self.device, &self.source_spec, self.exclude_from_capture) {
-                Ok(new_source) => {
-                    let new_size = new_source.size();
-                    let out = new_source.output_rect();
-                    let backdrop_hdr = new_source.is_hdr();
-                    let hdr_out = wants_hdr_output(self.hdr_output_policy, backdrop_hdr);
-                    let encs = encodings(backdrop_hdr, hdr_out);
-                    if new_size != self.capture_size || encs != self.encodings {
-                        self.renderer = GlassRenderer::new_with_encodings(
-                            &self.device.device,
-                            new_size.0,
-                            new_size.1,
-                            encs.0,
-                            encs.1,
-                        )?;
-                        self.capture_size = new_size;
-                        self.encodings = encs;
-                    }
-                    self.hdr_out = hdr_out;
-                    let mut layout = compute_layout_at(
-                        &self.material,
-                        &self.panel,
-                        self.scale,
-                        out,
-                        new_size.0,
-                        new_size.1,
-                        self.panel_pos,
-                    );
-                    apply_solid(&mut layout, self.solid);
-                    self.layout = layout;
-                    if self.overlay.is_hdr() != hdr_out {
-                        // HDR state changed: rebuild the composition swap chain.
-                        self.overlay = Overlay::new_with(
-                            &self.device.device,
-                            self.layout.x,
-                            self.layout.y,
-                            self.layout.win_w as u32,
-                            self.layout.win_h as u32,
-                            &OverlayConfig {
-                                exclude_from_capture: self.exclude_from_capture,
-                                hdr: hdr_out,
-                                click_through: self.click_through,
-                                hit_region: Some(self.layout.hit_region),
-                            },
-                        )?;
-                    } else {
-                        self.overlay.move_to(self.layout.x, self.layout.y);
-                    }
-                    // Recovery positions the window directly; nothing is pending.
-                    self.pending_move = None;
-                    self.applied_overlay_rect = self.layout.overlay_rect;
-                    self.source = Some(new_source);
-                    // The first frame from the new capture re-blurs and redraws.
-                    self.need_render = false;
-                    self.recoveries += 1;
-                    step.kind = StepKind::Recovered;
-                    return Ok(step);
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(250)),
+                return Ok(Step::new(StepKind::Idle));
             }
         }
+        let Ok(source) =
+            CapturedSource::open(&self.device, &self.source_spec, self.exclude_from_capture)
+        else {
+            self.retry_at = Some(Instant::now() + Duration::from_millis(250));
+            return Ok(Step::new(StepKind::Idle));
+        };
+        self.retry_at = None;
+        let size = source.size();
+        self.capture_rect = source.output_rect();
+        self.layout = compute_layout_at(
+            &self.material,
+            &self.panel,
+            self.scale,
+            self.capture_rect,
+            size.0,
+            size.1,
+            self.panel_pos,
+        );
+        apply_solid(&mut self.layout, self.solid);
+        self.sync_targets(size, source.is_hdr())?;
+        self.overlay.move_to(self.layout.x, self.layout.y);
+        self.pending_move = None;
+        self.applied_overlay_rect = self.layout.overlay_rect;
+        self.source = Some(source);
+        // A paced tick must not present the previous capture's blur. Opaque
+        // fallback, on the other hand, can draw without any desktop pixels.
+        self.need_render = true;
+        self.need_blur = true;
+        self.recoveries += 1;
+        Ok(Step::new(StepKind::Recovered))
     }
 
     /// Force the capture to be recreated on the next [`GlassOverlay::pump`] call
@@ -1446,10 +1479,7 @@ impl GlassOverlay {
         if self.panel_pos == Some((x, y)) {
             return Ok(());
         }
-        let Some(source) = self.source.as_ref() else {
-            return Err(Error::from(E_FAIL));
-        };
-        let out = source.output_rect();
+        let out = self.capture_rect;
         let mut layout = compute_layout_at(
             &self.material,
             &self.panel,
@@ -1482,8 +1512,9 @@ impl GlassOverlay {
 
     /// Turn refresh-locked pacing on or off explicitly, overriding the idle fallback
     /// of [`Pacing::Adaptive`] (see [`Pacing`]). With `true`, every
-    /// [`pump`](Self::pump) waits for a free swap chain frame slot and presents one
-    /// frame — one frame per display refresh, independent of backdrop changes —
+    /// [`pump`](Self::pump) waits for the hosted display's vertical blank (the
+    /// frame-latency waitable as fallback) and presents one frame — one frame per
+    /// display refresh, independent of backdrop changes —
     /// until `set_paced(false)`. With `false`, frames are presented only on backdrop
     /// changes, panel moves or [`keep_paced`](Self::keep_paced) again.
     pub fn set_paced(&mut self, paced: bool) {
@@ -1602,10 +1633,11 @@ impl GlassOverlay {
         self.stats.report()
     }
 
-    /// Ask for a screenshot of the next presented frame as straight RGBA8 pixels
+    /// Request a redraw and capture the next presented frame as premultiplied RGBA8 pixels
     /// (SDR sRGB; HDR frames are clamped to SDR white). Retrieve it with
     /// [`GlassOverlay::take_screenshot`]. Diagnostic only.
     pub fn request_screenshot(&mut self) {
+        self.need_render = true;
         self.screenshot_requested = true;
         self.screenshot = None;
     }
@@ -1657,11 +1689,7 @@ impl GlassOverlay {
             window_height: self.layout.win_h,
             panel_width: self.layout.glass_w,
             panel_height: self.layout.glass_h,
-            output_rect: self
-                .source
-                .as_ref()
-                .map(|s| s.output_rect())
-                .unwrap_or(self.layout.overlay_rect),
+            output_rect: self.capture_rect,
             capture_size: self.capture_size,
             backdrop_hdr: self.renderer.backdrop_encoding() == BackdropEncoding::Linear,
             hdr_output: self.hdr_out,
@@ -1852,6 +1880,29 @@ mod tests {
     }
 
     #[test]
+    fn layout_fits_side_shadow_and_clamps_pill_radius() {
+        let material = Material {
+            shadow_blur: 0.0,
+            shadow_offset: [-40.0, 2.0],
+            ..Material::regular()
+        };
+        let panel = PanelSpec {
+            width: 80.0,
+            height: 20.0,
+            radius: 100.0,
+        };
+        let out = RECT {
+            right: 640,
+            bottom: 480,
+            ..Default::default()
+        };
+        let layout = compute_layout(&material, &panel, 1.5, out, 640, 480);
+        assert!(layout.hit_region.x >= 60.0);
+        assert_eq!(layout.hit_region.radius, 15.0);
+        assert_eq!(layout.params.p1[2], 15.0);
+    }
+
+    #[test]
     fn layout_center_and_pinned_position() {
         let material = Material::regular();
         let panel = PanelSpec::default();
@@ -1954,6 +2005,147 @@ mod tests {
         assert!(on_demand.is_active());
         on_demand.expire(t0 + Duration::from_millis(100));
         assert!(!on_demand.is_active());
+    }
+
+    #[test]
+    fn pacing_holds_never_shorten_a_longer_lock() {
+        let now = Instant::now();
+        let mut adaptive = PacingState::new(Pacing::Adaptive, Duration::from_millis(100));
+        adaptive.keep(now, Duration::from_secs(2));
+        adaptive.keep(now, Duration::from_millis(20));
+        adaptive.on_move(now);
+        adaptive.expire(now + Duration::from_secs(1));
+        assert!(adaptive.is_active());
+        adaptive.expire(now + Duration::from_secs(2));
+        assert!(!adaptive.is_active());
+        let mut locked = PacingState::new(Pacing::RefreshLocked, Duration::ZERO);
+        locked.keep(now, Duration::from_millis(50));
+        locked.expire(now + Duration::from_secs(1));
+        assert!(locked.is_active());
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DXGI duplication"]
+    fn desktop_recovery_yields_and_reseeds_the_mirror() -> windows::core::Result<()> {
+        let mut glass = GlassOverlay::with_config(Config {
+            panel: PanelSpec {
+                width: 120.0,
+                height: 64.0,
+                radius: 18.0,
+            },
+            scale: Some(1.0),
+            click_through: true,
+            respect_system_preferences: false,
+            ..Default::default()
+        })?;
+        glass.run_for(Duration::from_millis(500))?;
+        assert!(glass.frames_rendered() > 0);
+        glass.request_screenshot();
+        assert_eq!(glass.pump(0)?.kind, StepKind::Rendered);
+        assert!(glass.take_screenshot().is_some());
+
+        // An unavailable source must return control, even in paced mode.
+        glass.source_spec = Source::dxgi_output(u32::MAX);
+        glass.set_paced(true);
+        glass.simulate_capture_loss();
+        glass.deadline = Some(Instant::now() + Duration::from_secs(2));
+        assert_eq!(glass.pump(0)?.kind, StepKind::Idle);
+        assert!(!glass.backdrop_ready);
+        let retry = glass.retry_at.unwrap();
+        glass.source_spec = Source::dxgi();
+        glass.move_panel_to(100, 80)?;
+        assert_eq!(glass.pump(0)?.kind, StepKind::Idle);
+        assert_eq!(glass.retry_at, Some(retry));
+        glass.retry_at = Some(Instant::now());
+        assert_eq!(glass.pump(0)?.kind, StepKind::Recovered);
+        assert!(!glass.backdrop_ready);
+        let rect = glass.overlay().rect();
+        assert_eq!((rect.left, rect.top), (100, 80));
+        let before = glass.frames_rendered();
+        let end = Instant::now() + Duration::from_secs(2);
+        while !glass.backdrop_ready && Instant::now() < end {
+            assert_eq!(glass.frames_rendered(), before);
+            glass.pump(16)?;
+        }
+        assert!(glass.backdrop_ready && glass.frames_rendered() > before);
+        let (w, h) = glass.capture_size;
+        assert_eq!(
+            glass.last_copied(),
+            &[RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32
+            }]
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with WGC window capture"]
+    fn wgc_resize_rebuilds_the_mirror() -> windows::core::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+        };
+        set_dpi_awareness();
+        // Use a test-owned, solid-colour window so no user content is needed.
+        let device = Device::new()?;
+        let mut target = Overlay::new_with(
+            &device.device,
+            20,
+            20,
+            240,
+            160,
+            &OverlayConfig {
+                click_through: true,
+                ..Default::default()
+            },
+        )?;
+        unsafe {
+            device
+                .context
+                .ClearRenderTargetView(target.rtv()?, &[0.2, 0.3, 0.5, 1.0])
+        };
+        assert!(target.present());
+        let hwnd = target.hwnd();
+        let mut glass = GlassOverlay::with_config(Config {
+            source: Source::wgc_hwnd(hwnd),
+            panel: PanelSpec {
+                width: 96.0,
+                height: 48.0,
+                radius: 10.0,
+            },
+            scale: Some(1.0),
+            click_through: true,
+            respect_system_preferences: false,
+            ..Default::default()
+        })?;
+        glass.run_for(Duration::from_millis(500))?;
+        assert!(glass.frames_rendered() > 0);
+        for (w, h) in [(320, 200), (180, 120)] {
+            let before = glass.frames_rendered();
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    w,
+                    h,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                )?;
+            }
+            let end = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < end {
+                glass.pump(16)?;
+                if glass.capture_size == (w as u32, h as u32) && glass.backdrop_ready {
+                    break;
+                }
+            }
+            assert_eq!(glass.capture_size, (w as u32, h as u32));
+            assert!(glass.backdrop_ready && glass.frames_rendered() > before);
+        }
+        Ok(())
     }
 
     #[test]

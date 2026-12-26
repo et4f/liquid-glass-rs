@@ -5,7 +5,8 @@ use windows::core::{Error, Result};
 use windows::Win32::Foundation::{E_FAIL, RECT};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
+    DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
 
 use crate::shader;
@@ -98,7 +99,12 @@ impl GlassParams {
         let m = material.normalized();
         Self {
             p0: [window_origin[0], window_origin[1], shape.cx, shape.cy],
-            p1: [shape.hw, shape.hh, shape.r, m.bevel],
+            p1: [
+                shape.hw,
+                shape.hh,
+                shape.r.max(0.0).min(shape.hw).min(shape.hh),
+                m.bevel,
+            ],
             p2: [m.thickness, m.ior, m.dispersion, m.exposure],
             p3: [m.saturation, m.tint_amount, m.rim_light, m.rim_shadow],
             p4: [
@@ -686,6 +692,15 @@ pub fn read_texture_rgba8(
 ) -> Result<(u32, u32, Vec<u8>)> {
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
+    // The readback loop assumes exactly four bytes per pixel in BGRA order.
+    if !matches!(
+        desc.Format,
+        DXGI_FORMAT_B8G8R8A8_UNORM
+            | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+            | DXGI_FORMAT_B8G8R8A8_TYPELESS
+    ) {
+        return Err(Error::from(E_FAIL));
+    }
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
         Height: desc.Height,
@@ -744,4 +759,26 @@ pub fn rect_offset(outer: RECT, inner: RECT) -> [f32; 2] {
         (inner.left - outer.left) as f32,
         (inner.top - outer.top) as f32,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra_readback_rejects_a_different_pixel_layout() {
+        let Ok(device) = Device::new() else { return };
+        let (texture, _, _) =
+            create_texture(&device.device, 8, 8, DXGI_FORMAT_R16G16B16A16_FLOAT).unwrap();
+        assert!(read_texture_rgba8(&device.device, &device.context, &texture).is_err());
+    }
+
+    #[test]
+    fn shader_radius_fits_short_side() {
+        for (radius, expected) in [(-1.0, 0.0), (5.0, 5.0), (200.0, 12.0)] {
+            let shape = RoundedRect::from_rect(0.0, 0.0, 100.0, 24.0, radius);
+            let params = GlassParams::new(&Material::regular(), [0.0; 2], shape, [128.0; 2]);
+            assert_eq!(params.p1[2], expected);
+        }
+    }
 }

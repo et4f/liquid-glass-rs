@@ -48,22 +48,22 @@ pub fn composite(backdrop: &mut Backdrop, pyramid: &BlurPyramid, glass: &Glass) 
 
             // Drop shadow, only where there is no glass.
             let mut base = backdrop.px[y * backdrop.width + x];
-            let shadow_d = if d > 0.0 {
-                d
-            } else {
-                glass
+            let coverage = clamp01(0.5 - d);
+            if coverage < 1.0 && m.shadow_alpha > 0.0 {
+                let shadow_d = glass
                     .shape
-                    .sdf(px - m.shadow_offset[0], py - m.shadow_offset[1])
-            };
-            if shadow_d < m.shadow_blur * 2.5 {
-                let a = m.shadow_alpha
-                    * (1.0 - smoothstep(-m.shadow_blur, m.shadow_blur * 2.5, shadow_d));
+                    .sdf(px - m.shadow_offset[0], py - m.shadow_offset[1]);
+                let mask = if m.shadow_blur > 0.0 {
+                    1.0 - smoothstep(-m.shadow_blur, m.shadow_blur * 2.5, shadow_d)
+                } else {
+                    clamp01(0.5 - shadow_d)
+                };
+                let a = m.shadow_alpha * mask;
                 for b in base.iter_mut().take(3) {
                     *b *= 1.0 - a;
                 }
             }
 
-            let coverage = clamp01(0.5 - d);
             if coverage <= 0.0 {
                 backdrop.px[y * backdrop.width + x] = base;
                 continue;
@@ -123,6 +123,33 @@ pub fn composite(backdrop: &mut Backdrop, pyramid: &BlurPyramid, glass: &Glass) 
 mod tests {
     use super::*;
     use crate::geometry::Circle;
+
+    #[test]
+    fn shadow_follows_horizontal_offset_outside_the_glass() {
+        for blur in [0.0, 1.0] {
+            let mut bg = Backdrop::new(40, 20, [1.0; 4]);
+            let pyramid = BlurPyramid::new(&bg, 0);
+            let shape = ShapeGroup::new([Circle {
+                cx: 20.5,
+                cy: 10.5,
+                r: 5.0,
+            }
+            .into()]);
+            let glass = Glass::new(
+                shape,
+                Material {
+                    shadow_offset: [6.0, 0.0],
+                    shadow_blur: blur,
+                    shadow_alpha: 0.5,
+                    ..Material::regular()
+                },
+            );
+            composite(&mut bg, &pyramid, &glass);
+            assert_eq!(bg.px[10 * 40 + 28][0], 0.5);
+            assert_eq!(bg.px[10 * 40 + 12][0], 1.0);
+            assert!(bg.px.iter().flatten().all(|c| c.is_finite()));
+        }
+    }
 
     #[test]
     fn far_pixels_are_untouched() {

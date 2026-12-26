@@ -41,11 +41,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_UINT,
-    DXGI_SAMPLE_DESC,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIOutput1, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
+    IDXGIDevice, IDXGIOutput1, IDXGIOutput5, IDXGIOutput6, IDXGIOutputDuplication, IDXGIResource,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_DESC,
     DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_POSITION,
     DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTPUT_DESC,
@@ -149,6 +149,7 @@ pub struct DesktopCapture {
     mirror: ID3D11Texture2D,
     srv: ID3D11ShaderResourceView,
     mirror_format: DXGI_FORMAT,
+    mirror_ready: bool,
     width: u32,
     height: u32,
     output_rect: RECT,
@@ -183,27 +184,34 @@ impl DesktopCapture {
             let output = adapter.EnumOutputs(output_index)?;
             let output_desc: DXGI_OUTPUT_DESC = output.GetDesc()?;
             let output1: IDXGIOutput1 = output.cast()?;
-            let duplication = output1.DuplicateOutput(device)?;
+            // Request FP16 explicitly on HDR outputs, but select the renderer
+            // encoding from the negotiated texture format, even on fallback.
+            let hdr_output = output
+                .cast::<IDXGIOutput6>()
+                .and_then(|o| o.GetDesc1())
+                .is_ok_and(|d| is_hdr_color_space(d.ColorSpace));
+            let duplication = if hdr_output {
+                output
+                    .cast::<IDXGIOutput5>()
+                    .and_then(|o| {
+                        o.DuplicateOutput1(
+                            device,
+                            0,
+                            &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_B8G8R8A8_UNORM],
+                        )
+                    })
+                    .or_else(|_| output1.DuplicateOutput(device))?
+            } else {
+                output1.DuplicateOutput(device)?
+            };
             let desc: DXGI_OUTDUPL_DESC = duplication.GetDesc();
             let width = desc.ModeDesc.Width;
             let height = desc.ModeDesc.Height;
             if width == 0 || height == 0 {
                 return Err(Error::from(E_FAIL));
             }
-            // HDR desktops are delivered as scRGB linear `R16G16B16A16_FLOAT`; SDR desktops as
-            // `B8G8R8A8_UNORM`. The color space of the output tells us which one to
-            // expect; the first acquired frame corrects the mirror format if the OS
-            // actually delivers something else (see `ingest`).
-            let hdr = output
-                .cast::<IDXGIOutput6>()
-                .and_then(|o| o.GetDesc1())
-                .map(|d| is_hdr_color_space(d.ColorSpace))
-                .unwrap_or(false);
-            let mirror_format = if hdr {
-                DXGI_FORMAT_R16G16B16A16_FLOAT
-            } else {
-                desc.ModeDesc.Format
-            };
+            let mirror_format = desc.ModeDesc.Format;
+            let hdr = mirror_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
 
             let mirror_desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
@@ -233,6 +241,7 @@ impl DesktopCapture {
                 mirror,
                 srv: srv.ok_or_else(|| Error::from(E_FAIL))?,
                 mirror_format,
+                mirror_ready: false,
                 width,
                 height,
                 output_rect: output_desc.DesktopCoordinates,
@@ -260,13 +269,14 @@ impl DesktopCapture {
     /// side effect of the compositor rebuilding the frame around it). A frame whose
     /// changed regions lie entirely inside those rectangles is reported as
     /// [`Frame::Echo`] and skipped, which breaks the Present -> duplicate -> redraw loop.
-    /// On [`Frame::Changed`] only the changed regions are copied into the mirror, so GPU
-    /// work per frame is proportional to what actually changed on screen.
+    /// The first desktop frame seeds the full mirror. Subsequent changes use
+    /// incremental copies whenever both dirty and move metadata are available.
     ///
     /// With [`set_verify_ignored_changes`](Self::set_verify_ignored_changes) enabled, the
     /// ignored rectangles are compared against the mirror instead of being skipped
     /// blindly, so real changes underneath the overlay are not dropped (see there).
     pub fn acquire(&mut self, timeout_ms: u32, ignore: &[RECT]) -> Result<Frame> {
+        self.last_present_time = 0;
         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut resource: Option<IDXGIResource> = None;
         match unsafe {
@@ -405,15 +415,27 @@ impl DesktopCapture {
         // first frame (and any format change, e.g. HDR toggled on/off) here.
         let mut src_desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { source.GetDesc(&mut src_desc) };
+        if (src_desc.Width, src_desc.Height) != self.size() {
+            return Err(Error::from(DXGI_ERROR_ACCESS_LOST));
+        }
         if src_desc.Format != self.mirror_format {
             self.rebuild_mirror(src_desc.Format)?;
         }
 
         let have_dirty = self.read_dirty_rects();
-        self.read_move_rects();
-        if !have_dirty {
-            // No region information: fall back to copying the whole frame.
+        let have_moves = self.read_move_rects();
+        if !self.mirror_ready || !have_dirty || !have_moves {
+            // Never compare against uninitialised pixels. The overlay uses
+            // last_copied() to decide whether its blur cache is still valid.
             unsafe { self.context.CopyResource(&self.mirror, &source) };
+            self.mirror_ready = true;
+            self.copied.clear();
+            self.copied.push(RECT {
+                left: 0,
+                top: 0,
+                right: self.width as i32,
+                bottom: self.height as i32,
+            });
             return Ok(Frame::Changed);
         }
         if self.dirty.is_empty() && self.moves.is_empty() {
@@ -601,8 +623,8 @@ impl DesktopCapture {
         false
     }
 
-    /// Fill `self.moves` with the frame's move rects. Best effort: an empty list on failure.
-    fn read_move_rects(&mut self) {
+    /// A failed query is distinct from a successful query with no moves.
+    fn read_move_rects(&mut self) -> bool {
         let rect_size = std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
         if self.moves.is_empty() {
             self.moves.resize(8, DXGI_OUTDUPL_MOVE_RECT::default());
@@ -617,7 +639,7 @@ impl DesktopCapture {
                 Ok(()) => {
                     let n = (got as usize / rect_size).min(self.moves.len());
                     self.moves.truncate(n);
-                    return;
+                    return true;
                 }
                 Err(e) if e.code() == DXGI_ERROR_MORE_DATA => {
                     let needed = (got as usize / rect_size).max(self.moves.len() * 2);
@@ -625,16 +647,16 @@ impl DesktopCapture {
                 }
                 Err(_) => {
                     self.moves.clear();
-                    return;
+                    return false;
                 }
             }
         }
         self.moves.clear();
+        false
     }
 
     /// Recreate the mirror (and its SRV) in `format`, discarding the old content.
-    /// The next dirty rects overwrite what changed; callers treat the frame that
-    /// triggered this as a full change (all rects are copied as usual).
+    /// The current frame will seed the entire replacement mirror.
     fn rebuild_mirror(&mut self, format: DXGI_FORMAT) -> Result<()> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: self.width,
@@ -663,6 +685,7 @@ impl DesktopCapture {
             self.srv = srv.ok_or_else(|| Error::from(E_FAIL))?;
         }
         self.mirror_format = format;
+        self.mirror_ready = false;
         self.hdr = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
         Ok(())
     }
@@ -717,7 +740,7 @@ impl DesktopCapture {
         self.output_rect
     }
 
-    /// True when the desktop is HDR: the mirror (and every copied frame) is
+    /// True when capture delivers HDR: the mirror (and every copied frame) is
     /// `R16G16B16A16_FLOAT` holding scRGB-linear light, so the renderer must use a
     /// linear (non-sRGB) backdrop, see `BackdropEncoding::Linear` in `liquidglass-d3d11`.
     pub fn is_hdr(&self) -> bool {

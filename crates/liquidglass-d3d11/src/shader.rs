@@ -130,10 +130,14 @@ float4 GlassPS(VSOut i) : SV_Target {
 
     // Drop shadow: outside the shape, shifted by the offset.
     float sd = sdRoundRect(p - c - shadowOffset, hs, r);
-    float shadowA = shadowAlpha * (1.0 - smoothstep(-shadowBlur, shadowBlur * 2.5, sd));
+    // Zero blur is a hard, pixel-antialiased shadow. Avoid coincident smoothstep edges.
+    float shadowMask = shadowBlur > 0.0
+        ? 1.0 - smoothstep(-shadowBlur, shadowBlur * 2.5, sd)
+        : saturate(0.5 - sd);
+    float shadowA = shadowAlpha * shadowMask;
 
     float3 col = float3(0.0, 0.0, 0.0);
-    if (coverage > 0.0) {
+    if (coverage > 0.0 && P7.w <= 0.5) {
         const float E = 0.5;
         float gx = glassSdf(p + float2(E, 0.0), c, hs, r) - glassSdf(p - float2(E, 0.0), c, hs, r);
         float gy = glassSdf(p + float2(0.0, E), c, hs, r) - glassSdf(p - float2(0.0, E), c, hs, r);

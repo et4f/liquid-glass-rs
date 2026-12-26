@@ -297,8 +297,9 @@ One default `GlassOverlay` on output 0 (DXGI, 2560×1600 at 200 %, panel
 below was measured while Windows had the primary output at 60 Hz (the panel is
 120 Hz-capable); the 120 Hz and 100 Hz secondary runs follow in the next
 subsection. `frame-waitable true` (`Overlay::is_frame_paced()`); stats from
-`--stats` / the test driver (`Step::wait_ms` = time spent waiting for a free
-swap chain frame slot before rendering).
+`--stats` / the test driver (`Step::wait_ms` = time spent waiting for the
+hosted display's vertical blank before rendering; these 60 Hz runs predate the
+vblank wait and woke on the swap chain's frame-latency waitable).
 
 | Scenario | Rendered | Present gap mean | Frame-slot wait | CPU draw | Present call | GPU blur | GPU glass |
 |---|---|---|---|---|---|---|---|
@@ -327,46 +328,50 @@ waiting ahead of the GPU commands, not shader time. In paced mode the wait is
 explicit (`wait_ms`) and happens before any GPU work, so the GPU timestamps
 measure the passes: 0.59 ms glass + 1.55 ms blur for the same motion.
 
-Cadence caveat at 60 Hz: with the primary configured at 60 Hz the waitable
-releases in a 20 / 20 / 10 ms pattern on the CPU side (mean 16.6 ms ≈ 60 fps)
-even though the average present interval is one display refresh; `present_gaps_ms`
-measures CPU submit ticks, so its p50 is ~20 ms and p95 ~20 ms. `DwmFlush` was
-also 10 ms at that time.
+Cadence caveat at 60 Hz (waitable-era, superseded by the vblank wait): with the
+primary configured at 60 Hz and pacing still waiting on the frame-latency
+waitable, the waitable released in a 20 / 20 / 10 ms pattern on the CPU side
+(mean 16.6 ms ≈ 60 fps) even though the average present interval was one display
+refresh. After `pump` switched to `Overlay::wait_for_vblank` the 60 Hz primary
+reported a steady 16.67 ms present gap (mean 16.67, p50 16.66–16.67, p95
+16.71–16.73 over 1.2–1.5 s drags, 90–91 frames; draw CPU 0.05 ms, `Present`
+call 1.6–1.7 ms, GPU blur ~0.5–0.7 ms).
 
 ### High-refresh and mixed-refresh outputs (measured 2026-12-24)
 
-Setup: primary `\\.\DISPLAY1` 2560×1600 @ 200 % (panel modes include 120 Hz,
-Windows was set to 60 Hz), secondary `\\.\DISPLAY2` 2560×1440 @ 125 % at 100 Hz.
-The primary was temporarily switched to 2560×1600 @ 120 Hz with
-`ChangeDisplaySettingsEx` for these runs and then restored to 60 Hz.
+Setup: primary `\\.\DISPLAY1` 2560×1600 @ 200 %, secondary `\\.\DISPLAY2`
+2560×1440 @ 125 % at 100 Hz. The primary was switched to its 2560×1600 @ 120 Hz
+mode with `ChangeDisplaySettingsEx` and left there.
 
-With the primary still at 60 Hz, an overlay on the 100 Hz secondary rendered
-~60 fps with the same 20 / 20 / 10 ms pattern (120 frames in 2.0 s, gaps mean
-16.70 ms, p50 19.98, p95 20.04) — the compositor cadence was limited by the
-60 Hz primary, not by the secondary panel.
+With the primary at 60 Hz and the frame-latency waitable pacing, an overlay on
+the 100 Hz secondary rendered ~60 fps with the 20 / 20 / 10 ms pattern (120
+frames in 2.0 s, gaps mean 16.70 ms, p50 19.98, p95 20.04). With the vblank wait
+and the primary still at 60 Hz, the 60 Hz primary itself was steady at 16.67 ms,
+while the 100 Hz secondary was still limited to ~60 fps with uneven 10 / 20 / 30
+ms gaps. Switching the primary to 120 Hz resolved both.
 
-Primary at 120 Hz (secondary at 100 Hz):
+Primary at 120 Hz (secondary at 100 Hz), `Overlay::wait_for_vblank` pacing,
+release build:
 
-| Scenario | Rendered | Present gap | Frame-slot wait | CPU draw | Present call | GPU blur | GPU glass |
-|---|---|---|---|---|---|---|---|
-| Output 0 (120 Hz), `RefreshLocked`, static 2.0 s | 240 (120.0 fps) | mean 8.34, p50 8.33, p95 8.42 ms | mean 6.48, p50 6.86, p95 8.09 ms | mean 0.04 ms | mean 0.06 ms | mean 0.11, p50 0.00 ms (cached) | mean 0.72, p50 0.56, p95 2.34 ms |
-| Output 0 (120 Hz), `Adaptive`, moving 1.5 s | 181 (120.7 fps) | mean 8.30, p50 8.33, p95 8.39 ms | mean 4.76, p50 4.67, p95 6.82 ms | mean 0.05 ms | mean 0.06 ms | mean 1.07, p50 0.38, p95 3.39 ms | mean 0.49, p50 0.24, p95 1.89 ms |
-| Output 1 (100 Hz panel), `RefreshLocked`, static 1.5 s | 181 (120.7 fps) | mean 8.30, p50 8.33, p95 8.40 ms | mean 6.36, p50 5.95, p95 8.04 ms | mean 0.05 ms | mean 0.06 ms | mean 0.29, p50 0.10 ms | mean 0.49, p50 0.16 ms |
-| Output 1 (100 Hz panel), `Adaptive`, moving 1.2 s | 145 (120.8 fps) | mean 8.30, p50 8.33, p95 8.39 ms | mean 5.40, p50 5.17, p95 6.91 ms | mean 0.07 ms | mean 0.07 ms | mean 0.19, p50 0.11 ms | mean 0.18, p50 0.09 ms |
+| Scenario | Rendered | Present gap | CPU draw | Present call | GPU blur | GPU glass |
+|---|---|---|---|---|---|---|
+| Output 0 (120 Hz), `Adaptive`, moving 2.5 s | 300 (120.0 fps) | mean 8.33, p50 8.33, p95 8.64 ms | mean 0.09 ms | mean 0.95 ms | mean 1.38 ms | mean 0.53 ms |
+| Output 0 (120 Hz), `Adaptive`, moving 1.5 s | 180 (120.0 fps) | mean 8.33, p50 8.33, p95 8.66 ms | mean 0.17 ms | mean 0.88 ms | mean 1.46 ms | mean 0.44 ms |
+| Output 0 (120 Hz), hold after move 300 ms | 36 (120.0 fps) | mean 8.38, p50 8.37, p95 9.30 ms | — | — | — | — |
+| Output 1 (100 Hz panel), `Adaptive`, moving 1.2 s | 120 (100.0 fps) | mean 10.00, p50 10.00, p95 10.05 ms | mean 0.04 ms | mean 0.86 ms | mean 0.27 ms | mean 0.69 ms |
 
-- On the 120 Hz output the wait/present cadence is a steady 8.33 ms (120 fps);
-  raw wait alternates ~8.0 / ~4.5 ms as the waitable is re-armed, and GPU cost
-  at 2560×1600 @ 200 % stays around 0.5–1.1 ms mean per frame.
-- `Adaptive` fallback: after stopping the move, paced frames continued for the
-  500 ms idle window (`paced=false` at +612 ms; rendered stopped at 241 after
-  181 move frames ≈ 60 paced frames in the tail) and then went idle (`paced=false`
-  at +815/+1017 ms, only a single stray desktop-change frame).
-- The 100 Hz secondary also receives 8.33 ms ticks from the compositor while the
-  primary is 120 Hz — DWM's composition cadence follows the primary output. What
-  the 100 Hz panel actually scans out (some of the 120 compositor frames per
-  second skipped) was not measured independently; see open items.
-- `DwmFlush` measured ~8.3 ms mean (alternating 7.8 / 8.8 ms) at primary 120 Hz
-  vs a steady ~10 ms at primary 60 Hz.
+- On the 120 Hz output the cadence is a steady 8.33 ms (120 fps) and on the
+  100 Hz output a steady 10.00 ms (100 fps) once the primary is 120 Hz; GPU cost
+  at 2560×1600 @ 200 % stays around 0.5–1.5 ms per frame.
+- With the primary at 60 Hz, the 100 Hz secondary ran at ~60 fps with 10 / 20 /
+  30 ms gaps and GPU glass rising to ~10 ms (an earlier waitable-only run of the
+  same setup was a steady 16.7 ms at ~60 fps). The uneven cadence disappeared
+  as soon as the primary was set to 120 Hz (vblank probe: output 0 8.3 ms,
+  output 1 10.0 ms, `DCompositionWaitForCompositorClock` 8.3 ms); the exact
+  reason the 60 Hz primary interfered with the secondary's paced submits was
+  not isolated.
+- `DwmFlush` / compositor clock measured ~8.3 ms at primary 120 Hz vs ~10 ms at
+  primary 60 Hz.
 
 ## Not yet measured (open items)
 

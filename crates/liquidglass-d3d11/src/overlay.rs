@@ -529,9 +529,8 @@ impl Overlay {
                         }
                     }
                 }
-                // Ends the batch: commits both moves (or frees the batch if one failed).
-                let _ = EndDeferWindowPos(hdwp);
-                if ok {
+                // A failed DeferWindowPos invalidates the batch handle.
+                if ok && EndDeferWindowPos(hdwp).is_ok() {
                     return;
                 }
             }
@@ -598,9 +597,15 @@ impl Overlay {
         unsafe { self.swapchain.GetBuffer(0) }
     }
 
-    /// Rectangle in desktop pixels.
+    /// Current rectangle in desktop pixels, falling back to the initial rectangle
+    /// if the window is no longer available.
     pub fn rect(&self) -> RECT {
-        self.rect
+        let mut rect = self.rect;
+        if unsafe { GetWindowRect(self.hwnd, &mut rect) }.is_ok() {
+            rect
+        } else {
+            self.rect
+        }
     }
 
     /// True when the swap chain exposes a frame-latency waitable object

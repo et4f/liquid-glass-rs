@@ -69,14 +69,21 @@ use it behind `--stats` (numbers in `performance.md`).
 - `IDCompositionDevice::CreateTargetForHwnd(hwnd, topmost=true)`, one visual
   bound to the swap chain as content; `Present(1, 0)` syncs to the compositor.
 - Refresh-locked pacing (`Pacing::RefreshLocked` / `Adaptive`, see ADR 0005):
-  `Overlay::wait_for_frame(timeout_ms)` waits on the frame-latency waitable
-  object — signalled when the swap chain has a free frame slot, about once per
-  display refresh — *before* any GPU work, then the frame is drawn and presented
-  with `Present(1, 0)`. The wait is reported as `Step::wait_ms` /
-  `Stats::wait_ms`; GPU timestamps and `draw_ms` start after it, so they measure
-  the passes instead of the vsync wait. `Overlay::is_frame_paced()` reports
-  whether the handle exists. On-demand frames skip the wait and keep the
-  previous `Present(1, 0)` behaviour.
+  `Overlay::wait_for_vblank()` waits for the vertical blank of the output whose
+  rectangle contains the window's centre (re-resolved automatically when the
+  window moves to another output; `IDXGIOutput::WaitForVBlank`) *before* any GPU
+  work; if no output matches it falls back to
+  `Overlay::wait_for_frame(timeout_ms)`, the frame-latency waitable object
+  (signalled when the swap chain has a free frame slot, about once per refresh
+  on a single-display setup). The frame is then drawn and presented with
+  `Present(1, 0)`. The wait is reported as `Step::wait_ms` / `Stats::wait_ms`;
+  GPU timestamps and `draw_ms` start after it, so they measure the passes
+  instead of the vsync wait. `Overlay::is_frame_paced()` reports whether the
+  waitable handle exists; `Overlay::composition_rate()` reports the DWM
+  compositor frame rate. On-demand frames skip the wait and keep the previous
+  `Present(1, 0)` behaviour. The vblank wait is preferred because the frame-
+  latency waitable wakes on the compositor clock, which in mixed-refresh
+  multi-monitor setups is not the hosted display's refresh rate.
 - Flip-model buffers rotate on every `Present`, so `Overlay::rtv()` re-queries
   `GetBuffer(0)` each frame and caches one RTV per physical buffer (two in
   total). Drawing through a stale RTV would present an outdated or blank frame.
@@ -143,8 +150,10 @@ one step of the loop below and returns a `Step` (kind, changed flag, timings);
 
 1. `AcquireNextFrame(timeout)` on the duplication object. `timeout` is
    `timeout_ms` in on-demand pacing, and 0 in refresh-locked pacing (the frame
-   rhythm comes from the swap chain waitable instead; the capture is still
-   polled every refresh).
+   rhythm comes from the display vblank wait instead; the capture is still
+   polled every refresh). `acquire_timeout` stays `timeout_ms` while no
+   backdrop is ready yet (initial seed after creation or recovery), so the first
+   frame is waited for even in paced mode.
 2. `LastPresentTime == 0` → pointer-only frame, release and skip.
 3. Read dirty rects (`GetFrameDirtyRects`) and move rects (`GetFrameMoveRects`).
 4. Process move destinations, then dirty rects: clamp to the output, split into
@@ -308,9 +317,9 @@ its box never need a copy.
 | `--wgc` | use the Windows Graphics Capture monitor source instead of Desktop Duplication (requires exclusion; no echo filter) |
 | `--wgc-window TITLE` | use Windows Graphics Capture on the first visible top-level window whose title contains TITLE (own process excluded); implies WGC |
 | `--hdr-output auto\|off\|force` | HDR composition policy: `auto` (default) FP16 scRGB swap chain when the captured output is HDR, `off` always 8-bit sRGB, `force` always FP16 scRGB (for testing on SDR displays) |
-| `--pacing on-demand\|adaptive\|refresh` | frame pacing (default `on-demand`): `refresh` = one vsync-aligned frame per display refresh through the swap chain waitable, `adaptive` = that while the panel moves, falling back to `on-demand` after `--pacing-idle` |
+| `--pacing on-demand\|adaptive\|refresh` | frame pacing (default `on-demand`): `refresh` = one vsync-aligned frame per display refresh by waiting for the hosted output's vblank (frame-latency waitable as fallback), `adaptive` = that while the panel moves, falling back to `on-demand` after `--pacing-idle` |
 | `--pacing-idle MS` | idle window of `--pacing adaptive` in milliseconds (default 500) |
-| `--stats` | print per-frame timing percentiles on exit: swap chain frame-slot wait (paced frames), CPU render start→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
+| `--stats` | print per-frame timing percentiles on exit: vblank / frame-slot wait (paced frames), CPU render start→draw end, Present call, capture→present latency (DXGI LastPresentTime or WGC SystemRelativeTime mapped to QPC), present cadence (interval between rendered frames), and GPU blur/glass pass times (D3D11 timestamp queries via `GpuTimer`) |
 | `--no-exclude` | do not set `WDA_EXCLUDEFROMCAPTURE` (window visible in screenshots) |
 | `--click-through` | hide the input window so clicks pass through the whole panel to windows below |
 | `--ignore-system-prefs` | always draw live glass instead of following Windows preferences (transparency off / high contrast -> opaque solid fill, animations off -> no adaptive pacing after moves) |

@@ -301,7 +301,13 @@ fn run() -> windows::core::Result<()> {
 
         if dirty {
             renderer.update_blur(&device.context, &backdrop_srv, material.blur);
-            let params = GlassParams::new(&material, [0.0, 0.0], shape, [BG_W as f32, BG_H as f32]);
+            // The generated backdrop starts at the panel, inside the window's shadow margin.
+            let params = GlassParams::new(
+                &material,
+                [-(margin as f32); 2],
+                shape,
+                [BG_W as f32, BG_H as f32],
+            );
             let rtv = overlay.rtv()?;
             renderer.draw_glass(&device.context, rtv, win_w as u32, win_h as u32, &params);
             overlay.present();

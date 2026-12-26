@@ -106,7 +106,8 @@ app scene texture (BGRA8, RENDER_TARGET | SHADER_RESOURCE)
 
 - `liquidglass-overlay`: multi-output placement (one `GlassOverlay` per output) is
   verified with one process per output; refresh-locked present is implemented
-  (`Pacing`, frame-latency waitable object, see ADR 0005). Fine-grained
+  (`Pacing`, display-vblank wait with frame-latency waitable fallback, see ADR
+  0005). Fine-grained
   per-control scissor when merged ROIs are large and controls are few. `GlassControl::with_encodings` selects the
   scene and output encodings (`OutputEncoding::Scrgb` writes linear scRGB into an
   FP16 target); the app owns that target, so no swap chain is created here.

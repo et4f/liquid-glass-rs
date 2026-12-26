@@ -10,8 +10,17 @@ All notable changes to `liquid-glass-rs` are recorded here. The format follows
 
 - **liquidglass-d3d11**: `Overlay::wait_for_vblank` (waits for the vertical
   blank of the output that hosts the window, re-resolved by window center on
-  move) and `Overlay::composition_rate` (DWM compositor frame rate from
-  `IDCompositionDevice::GetFrameStatistics`).
+  move), `Overlay::composition_rate` (DWM compositor frame rate from
+  `IDCompositionDevice::GetFrameStatistics`) and `Overlay::rect()` returning the
+  live window rectangle.
+- **liquidglass-backdrop**: DXGI capture seeds the whole mirror on the first
+  frame and after any mirror rebuild; when dirty/move region metadata is
+  unavailable it falls back to a full-frame copy. HDR outputs request FP16 scRGB
+  through `IDXGIOutput5::DuplicateOutput1` with an `B8G8R8A8_UNORM` fallback, and
+  `is_hdr()` follows the negotiated capture format.
+- **liquidglass-overlay**: opt-in desktop tests (`--ignored`) for capture-loss
+  recovery/re-seeding and WGC window-resize mirror rebuild; unit tests for
+  shadow offset, radius clamping, pacing holds and read-back format checks.
 
 ### Changed
 
@@ -19,8 +28,36 @@ All notable changes to `liquid-glass-rs` are recorded here. The format follows
   instead of the swap chain frame-latency waitable (the waitable keeps waking on
   the compositor clock, which is not the display's refresh rate in mixed-refresh
   multi-monitor setups). Falls back to `wait_for_frame` when no output matches.
+  Measured cadence: steady 8.33 ms on a 120 Hz primary and 10.00 ms on a 100 Hz
+  secondary; 16.67 ms on a 60 Hz primary.
 - `Overlay::move_to` uses `SWP_NOREDRAW | SWP_NOSENDCHANGING` so the window move
-  does not repaint on its own before the new frame is presented.
+  does not repaint on its own before the new frame is presented; `move_to`
+  checks `EndDeferWindowPos` and falls back to per-window moves if batching
+  fails.
+- `GlassOverlay` capture recovery yields: each `pump` attempts to reopen the
+  capture at most once, retries 250 ms apart and returns `StepKind::Idle` while
+  waiting (honouring `timeout_ms` and the `run`/`run_for` deadline instead of
+  blocking the host loop). Rendering waits for the replacement mirror to be
+  seeded (`backdrop_ready`) before drawing or blurring; `sync_targets` re-creates
+  the renderer and HDR swap chain when the first frame's format differs from the
+  initial output description. `move_panel_to` works while the capture is down.
+- WGC window capture checks the frame's `ContentSize` and reports
+  `DXGI_ERROR_ACCESS_LOST` when the captured window was resized, so the mirror
+  and frame pool are rebuilt at the new size; DXGI capture also reports capture
+  loss when the duplicated surface size no longer matches the mirror.
+- Pacing holds (`keep_paced`, adaptive `on_move`) never shorten a longer lock or
+  an indefinite `set_paced(true)`.
+- Layout and optics: rounded radii are clamped to half the shorter side in the
+  CPU SDF, `GlassParams` and layout/hit region; the shadow margin accounts for
+  both X and Y shadow offsets; the drop shadow is drawn only outside the glass,
+  with a hard antialiased edge for zero shadow blur (CPU reference and HLSL
+  agree); solid fallback skips glass refraction; the playground uses the
+  margin-corrected panel origin. Golden images updated accordingly.
+- `Overlay::is_click_through` state is reused when recovery rebuilds the
+  overlay; `read_texture_rgba8` rejects textures that are not 4-byte BGRA;
+  `request_screenshot` requests a redraw and a failed read-back yields `None`
+  instead of aborting `pump`; `last_present_time` is reset per `acquire`;
+  `read_move_rects` returns whether the query succeeded.
 
 ### Fixed
 
@@ -29,6 +66,11 @@ All notable changes to `liquid-glass-rs` are recorded here. The format follows
   rendered for that position, so the shown pixels and the window's place on
   screen change in the same composition (previously the window jumped to the
   new position while still showing the old frame until the next present).
+- Echo verification never compares against an uninitialised mirror (the first
+  frame and any format/size change seed the whole mirror), and missing move-rect
+  metadata no longer causes partial copies that leave stale pixels.
+- A capture that cannot be reopened (anymore) no longer traps `pump` in an
+  infinite retry loop.
 
 ## [0.1.0] - 2026-12-24
 

@@ -105,12 +105,17 @@ Status as of 2026-12-23.
       `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`, maximum frame latency
       1 and a frame-latency waitable object; `Pacing::{OnDemand, RefreshLocked,
       Adaptive}` (`Config::{pacing, pacing_idle}`, `set_paced`, `keep_paced`,
-      `is_paced`). In paced mode `pump` waits for a free frame slot before any
-      GPU work and presents one frame per display refresh independent of
-      desktop content; `Adaptive` falls back to on-demand `pacing_idle` (default
-      500 ms) after the last move / `keep_paced`. Blur is cached when the
-      backdrop is still; `wait_ms` reported separately. Measured on the dev
-      machine (60 Hz and 120 Hz primary outputs, DXGI and WGC) in `performance.md`;
+      `is_paced`). In paced mode `pump` waits for the vertical blank of the
+      display hosting the window before any GPU work (`Overlay::wait_for_vblank`,
+      falling back to the frame-latency waitable object when no output matches)
+      and presents one frame per display refresh independent of desktop content;
+      `move_panel_to` records the target and `pump` moves the window right before
+      presenting the frame rendered for the new position. `Adaptive` falls back
+      to on-demand `pacing_idle` (default 500 ms) after the last move /
+      `keep_paced`; a shorter hold never truncates a longer one. Blur is cached
+      when the backdrop is still; `wait_ms` reported separately. Measured on the
+      dev machine (60 Hz and 120 Hz primary, 100 Hz secondary, DXGI and WGC) in
+      `performance.md`;
       composition cadence follows the primary output (100 Hz secondary not
       independently scanout-verified).
 - [x] In-app control entry point: `GlassControl` (glass over the application's own
